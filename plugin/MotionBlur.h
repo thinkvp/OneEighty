@@ -64,6 +64,29 @@ cv::Mat EstimateFlow(const cv::Mat& from, const cv::Mat& to, const ChannelOrder&
 void EstimateFlowPair(const cv::Mat& a, const cv::Mat& b, const ChannelOrder& order, int flowWidth, cv::Mat& fab,
                       cv::Mat& fba, int disPreset = 2 /* PRESET_MEDIUM */, bool refineEdges = true);
 
+// Mean |a-b| per channel (0..255; float frames: 0..1 = 0..255) on a 64x64
+// sample grid of two 4-channel frames; -1 if not comparable.
+double SampledDiff(const cv::Mat& a, const cv::Mat& b);
+
+// Shot changes around a frame pair. Footage that was edited before it reached
+// the timeline (or a nested sequence) can cut inside the clip. Exact frame
+// timing builds each output frame from source frames A and B either side of
+// its moment, with the frame before A (P) and after B (N) for the motion:
+// across a cut that blends two shots and smears them along motion that
+// doesn't exist. A cut shows as a difference between two frames that stands
+// far above the differences next to it (a fast pan or a flash raises its
+// neighbours too; a dissolve raises none far enough).
+struct Cuts
+{
+    bool ab = false; // A and B are different shots: use the nearer one alone
+    bool pa = false; // P belongs to the shot before A's: leave it out of the motion
+    bool bn = false; // N belongs to the shot after B's
+    double dab = -1, dpa = -1, dbn = -1; // the differences (SampledDiff), -1 = frame missing
+};
+// P / N may be null (not fetched, clip edges). Without either, nothing is
+// called a cut: there is nothing to compare A-B against.
+Cuts FindCuts(const cv::Mat* P, const cv::Mat& A, const cv::Mat& B, const cv::Mat* N);
+
 // Colour for a motion vector (hue = direction, saturation = speed / norm), RGB 0..1.
 void VectorColour(float vx, float vy, float norm, float rgb[3]);
 

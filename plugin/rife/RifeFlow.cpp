@@ -282,22 +282,39 @@ public:
         return true;
     }
 
-    bool Estimate(const cv::Mat& a, const cv::Mat& b, const ChannelOrder& order, int maxPixels,
-                  const std::vector<float>& ts, std::vector<Field>* out, std::string* err) override
+    bool Estimate(const cv::Mat* const* frames, int nFrames, const ChannelOrder& order, int maxPixels, Segment* segs,
+                  int nSegs, std::string* err) override
     {
-        if (a.empty() || b.empty() || a.size() != b.size() || a.type() != b.type())
-            return Fail(err, "RIFE: frames differ in size or type");
-        const int W = a.cols, H = a.rows;
-        const double s = std::min(1.0, std::sqrt((double)maxPixels / ((double)W * H)));
-        const int aw = std::max(32, (int)std::lround(W * s)), ah = std::max(32, (int)std::lround(H * s));
-        cv::Mat sa = a, sb = b;
-        if (aw != W || ah != H)
-        {
-            cv::resize(a, sa, cv::Size(aw, ah), 0, 0, cv::INTER_AREA);
-            cv::resize(b, sb, cv::Size(aw, ah), 0, 0, cv::INTER_AREA);
-        }
+        std::vector<char> used(std::max(nFrames, 0), 0);
+        const cv::Mat* first = nullptr;
+        for (int i = 0; i < nSegs; ++i)
+            for (const int k : {segs[i].a, segs[i].b})
+            {
+                if (k < 0 || k >= nFrames || !frames[k] || frames[k]->empty())
+                    return Fail(err, "RIFE: a segment's frame is missing");
+                if (!first)
+                    first = frames[k];
+                if (frames[k]->size() != first->size() || frames[k]->type() != first->type())
+                    return Fail(err, "RIFE: frames differ in size or type");
+                used[k] = 1;
+            }
+        if (!first)
+            return true; // nothing asked
+        const int W = first->cols, H = first->rows;
+        int aw = W, ah = H;
+        AnalysisSize(W, H, maxPixels, &aw, &ah);
         const int wp = (aw + 31) / 32 * 32, hp = (ah + 31) / 32 * 32;
-        const ncnn::Mat in0 = ToInput(sa, order, wp, hp), in1 = ToInput(sb, order, wp, hp);
+        // each frame once, whichever segments use it
+        std::vector<ncnn::Mat> in(nFrames);
+        for (int k = 0; k < nFrames; ++k)
+        {
+            if (!used[k])
+                continue;
+            cv::Mat small = *frames[k];
+            if (aw != W || ah != H)
+                cv::resize(*frames[k], small, cv::Size(aw, ah), 0, 0, cv::INTER_AREA);
+            in[k] = ToInput(small, order, wp, hp);
+        }
         // only the GPU part is serialised: the CPU preparation above overlaps
         // with another render's inference (Premiere renders frames in parallel)
         std::lock_guard<std::mutex> lock(mu_);
@@ -309,74 +326,82 @@ public:
         opt.workspace_vkallocator = blob;
         opt.staging_vkallocator = staging;
         bool ok = true;
-        out->assign(ts.size(), Field());
         {
             ncnn::VkCompute cmd(vkdev_);
-            ncnn::VkMat in0g, in1g;
-            cmd.record_upload(in0, in0g, opt); // casts to fp16 storage and packs as the network expects
-            cmd.record_upload(in1, in1g, opt);
-            for (size_t i = 0; i < ts.size() && ok; ++i)
+            std::vector<ncnn::VkMat> ing(nFrames);
+            for (int k = 0; k < nFrames; ++k)
+                if (used[k])
+                    cmd.record_upload(in[k], ing[k], opt); // casts to fp16 storage and packs as the network expects
+            for (int sg = 0; sg < nSegs && ok; ++sg)
             {
-                ncnn::VkMat fg, mg;
-                const ncnn::VkMat tg = Timestep(ts[i], wp, hp, cmd, opt);
-                ncnn::Extractor ex = net_.create_extractor();
-                ex.set_blob_vkallocator(blob);
-                ex.set_workspace_vkallocator(blob);
-                ex.set_staging_vkallocator(staging);
-                ex.input("in0", in0g);
-                ex.input("in1", in1g);
-                ex.input("in2", tg);
-                // final flows (4 channels) and the blend mask after the sigmoid: see
-                // the end of flownet.param (out0 = warp(in0, flow[0:2]) * mask +
-                // warp(in1, flow[2:4]) * (1 - mask))
-                if (ex.extract("327", fg, cmd) != 0 || ex.extract("332", mg, cmd) != 0)
+                const std::vector<float>& ts = segs[sg].ts;
+                std::vector<Field>* out = &segs[sg].fields;
+                const ncnn::VkMat& in0g = ing[segs[sg].a];
+                const ncnn::VkMat& in1g = ing[segs[sg].b];
+                out->assign(ts.size(), Field());
+                for (size_t i = 0; i < ts.size() && ok; ++i)
                 {
-                    ok = Fail(err, "RIFE: inference failed");
-                    break;
-                }
-                ncnn::Mat fc, mc;
-                cmd.record_download(fg, fc, opt); // back to fp32
-                cmd.record_download(mg, mc, opt);
-                if (cmd.submit_and_wait() != 0)
-                {
-                    ok = Fail(err, "RIFE: GPU submit failed");
-                    break;
-                }
-                cmd.reset();
-                Field& fld = (*out)[i];
-                if (fc.c == 1 && fc.elempack == 4 && fc.elembits() == 32 && mc.c == 1 && mc.elempack == 1 &&
-                    mc.elembits() == 32 && fc.w >= aw && fc.h >= ah && mc.w >= aw && mc.h >= ah)
-                {
-                    // the 4 flow channels arrive packed per pixel: exactly the float4 field the
-                    // CUDA side wants, so hand the downloaded buffers over without converting
-                    fld.flow = cv::Mat(ah, aw, CV_32FC4, fc.data, (size_t)fc.w * fc.elemsize);
-                    fld.mask = cv::Mat(ah, aw, CV_32FC1, mc.data, (size_t)mc.w * mc.elemsize);
-                    fld.keep = std::make_shared<std::pair<ncnn::Mat, ncnn::Mat>>(fc, mc);
-                    continue;
-                }
-                const ncnn::Mat f = Unpack(fc, opt), m = Unpack(mc, opt); // other layouts: convert
-                if (f.c < 4 || m.c < 1 || f.w < aw || f.h < ah)
-                {
-                    ok = Fail(err, "RIFE: unexpected output shape");
-                    break;
-                }
-                fld.flow.create(ah, aw, CV_32FC4);
-                fld.mask.create(ah, aw, CV_32FC1);
-                for (int y = 0; y < ah; ++y)
-                {
-                    float* d = fld.flow.ptr<float>(y);
-                    const float* c0 = f.channel(0).row(y);
-                    const float* c1 = f.channel(1).row(y);
-                    const float* c2 = f.channel(2).row(y);
-                    const float* c3 = f.channel(3).row(y);
-                    for (int x = 0; x < aw; ++x, d += 4)
+                    ncnn::VkMat fg, mg;
+                    const ncnn::VkMat tg = Timestep(ts[i], wp, hp, cmd, opt);
+                    ncnn::Extractor ex = net_.create_extractor();
+                    ex.set_blob_vkallocator(blob);
+                    ex.set_workspace_vkallocator(blob);
+                    ex.set_staging_vkallocator(staging);
+                    ex.input("in0", in0g);
+                    ex.input("in1", in1g);
+                    ex.input("in2", tg);
+                    // final flows (4 channels) and the blend mask after the sigmoid: see
+                    // the end of flownet.param (out0 = warp(in0, flow[0:2]) * mask +
+                    // warp(in1, flow[2:4]) * (1 - mask))
+                    if (ex.extract("327", fg, cmd) != 0 || ex.extract("332", mg, cmd) != 0)
                     {
-                        d[0] = c0[x];
-                        d[1] = c1[x];
-                        d[2] = c2[x];
-                        d[3] = c3[x];
+                        ok = Fail(err, "RIFE: inference failed");
+                        break;
                     }
-                    std::memcpy(fld.mask.ptr<float>(y), m.channel(0).row(y), sizeof(float) * aw);
+                    ncnn::Mat fc, mc;
+                    cmd.record_download(fg, fc, opt); // back to fp32
+                    cmd.record_download(mg, mc, opt);
+                    if (cmd.submit_and_wait() != 0)
+                    {
+                        ok = Fail(err, "RIFE: GPU submit failed");
+                        break;
+                    }
+                    cmd.reset();
+                    Field& fld = (*out)[i];
+                    if (fc.c == 1 && fc.elempack == 4 && fc.elembits() == 32 && mc.c == 1 && mc.elempack == 1 &&
+                        mc.elembits() == 32 && fc.w >= aw && fc.h >= ah && mc.w >= aw && mc.h >= ah)
+                    {
+                        // the 4 flow channels arrive packed per pixel: exactly the float4 field the
+                        // CUDA side wants, so hand the downloaded buffers over without converting
+                        fld.flow = cv::Mat(ah, aw, CV_32FC4, fc.data, (size_t)fc.w * fc.elemsize);
+                        fld.mask = cv::Mat(ah, aw, CV_32FC1, mc.data, (size_t)mc.w * mc.elemsize);
+                        fld.keep = std::make_shared<std::pair<ncnn::Mat, ncnn::Mat>>(fc, mc);
+                        continue;
+                    }
+                    const ncnn::Mat f = Unpack(fc, opt), m = Unpack(mc, opt); // other layouts: convert
+                    if (f.c < 4 || m.c < 1 || f.w < aw || f.h < ah)
+                    {
+                        ok = Fail(err, "RIFE: unexpected output shape");
+                        break;
+                    }
+                    fld.flow.create(ah, aw, CV_32FC4);
+                    fld.mask.create(ah, aw, CV_32FC1);
+                    for (int y = 0; y < ah; ++y)
+                    {
+                        float* d = fld.flow.ptr<float>(y);
+                        const float* c0 = f.channel(0).row(y);
+                        const float* c1 = f.channel(1).row(y);
+                        const float* c2 = f.channel(2).row(y);
+                        const float* c3 = f.channel(3).row(y);
+                        for (int x = 0; x < aw; ++x, d += 4)
+                        {
+                            d[0] = c0[x];
+                            d[1] = c1[x];
+                            d[2] = c2[x];
+                            d[3] = c3[x];
+                        }
+                        std::memcpy(fld.mask.ptr<float>(y), m.channel(0).row(y), sizeof(float) * aw);
+                    }
                 }
             }
         }
@@ -386,9 +411,13 @@ public:
     }
 
 private:
-    // RIFE's time input is a constant map the size of the frame. Sample times
-    // repeat from frame to frame (one set for 2:1 cadences, a short cycle for
-    // 59.94p -> 25p), so the uploaded maps are kept on the GPU and reused.
+    // RIFE's time input is a constant map the size of the frame. On 2:1
+    // cadences (50p -> 25p) the sample times are the same for every frame, so
+    // the uploaded maps are kept on the GPU and reused. On 59.94p -> 25p they
+    // don't repeat (the phase cycles through 1250 values) and every sample
+    // builds and uploads its map: ~1 ms each, ~6 ms per frame (Dec 2026,
+    // RTX 5070 Ti). Rounding the times to 1/64 frame makes them repeat and
+    // saves that, but moves each sample by up to 1/128 frame: not done.
     ncnn::VkMat Timestep(float t, int wp, int hp, ncnn::VkCompute& cmd, const ncnn::Option& opt)
     {
         t = std::clamp(t, 0.0f, 1.0f);
@@ -420,6 +449,29 @@ private:
 };
 
 } // namespace
+
+void AnalysisSize(int W, int H, int maxPixels, int* aw, int* ah)
+{
+    const double s = std::min(1.0, std::sqrt((double)maxPixels / ((double)W * H)));
+    *aw = std::max(32, (int)std::lround(W * s));
+    *ah = std::max(32, (int)std::lround(H * s));
+    if (s >= 1.0)
+        return;
+    // A whole-number reduction when one lands near the budget: UHD at the
+    // 1080p setting (2.1 MP) is then exactly 1920 x 1080, not 1932 x 1087.
+    // Halving (or 1/3, 1/4) is what cv::resize does several times faster
+    // than an odd ratio; on 32-bit float UHD frames the odd ratio took about
+    // as long as RIFE itself (Nov 2026 log: ~170 of 336 ms).
+    const int d = (int)std::lround(1.0 / s);
+    if (d < 2 || W % d != 0 || H % d != 0 || W / d < 32 || H / d < 32)
+        return;
+    const double pixels = (double)(W / d) * (H / d);
+    if (pixels <= 1.06 * maxPixels && pixels >= 0.85 * maxPixels)
+    {
+        *aw = W / d;
+        *ah = H / d;
+    }
+}
 
 std::unique_ptr<Engine> Engine::Create(const std::wstring& modelDir, std::string* err)
 {

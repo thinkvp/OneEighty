@@ -178,14 +178,44 @@ __global__ void KSobel(const float* I, int w, int h, float* gx, float* gy)
     gy[y * w + x] = (g - a) + 2.0f * (hh - b) + (k - c);
 }
 
+// ------------------------------------------------- several flows at once
+// One output frame needs four to six motion estimates between its frames
+// (two-sided motion: each of A and B against both its neighbours, forward and
+// back). Run one after another they took ~4.5 ms each on any recent GPU: the
+// work is ~380 small kernel launches per estimate and a patch search that is
+// serial by nature, not arithmetic. So the kernels of an estimate take a
+// batch: the flow's index comes from the grid (blockIdx.z, or .y on the 1-D
+// grids), its frames from BatchIn / BatchOut, and its scratch data sits at
+// index * (elements per flow at this level) in the shared buffers. Every flow
+// is computed exactly as on its own; only the number of launches changes.
+// (The kernels add the flow's offset to their element index rather than to
+// the buffer pointers: shifting the pointers of VarBufs made the solver
+// kernels ~70% slower per launch, the struct no longer living in registers.)
+constexpr int kMaxBatch = 6;
+
+struct BatchIn
+{
+    const float* I0[kMaxBatch]; // luma of the frame the motion starts from
+    const float* I1[kMaxBatch]; // ... and of the frame it leads to
+    const float* gx[kMaxBatch]; // gradients of I0
+    const float* gy[kMaxBatch];
+};
+
+struct BatchOut
+{
+    float2* p[kMaxBatch];
+};
+
 // ------------------------------------------------- patch inverse search
 // Sums over each patch of Ix^2, Iy^2, IxIy, Ix, Iy.
-__global__ void KStructure(const float* gx, const float* gy, int w, int ws, int hs, int stride, float* xx, float* yy,
-                           float* xy, float* sx, float* sy)
+__global__ void KStructure(BatchIn in, int w, int ws, int hs, int stride, float* xx, float* yy, float* xy, float* sx,
+                           float* sy)
 {
     const int js = blockIdx.x * blockDim.x + threadIdx.x, is = blockIdx.y * blockDim.y + threadIdx.y;
     if (js >= ws || is >= hs)
         return;
+    const float* gx = in.gx[blockIdx.z];
+    const float* gy = in.gy[blockIdx.z];
     const int i = is * stride, j = js * stride;
     float a = 0, b = 0, c = 0, d = 0, e = 0;
     for (int r = 0; r < kPsz; ++r)
@@ -198,7 +228,7 @@ __global__ void KStructure(const float* gx, const float* gy, int w, int ws, int 
             d += X;
             e += Y;
         }
-    const int k = is * ws + js;
+    const int k = blockIdx.z * ws * hs + is * ws + js;
     xx[k] = a;
     yy[k] = b;
     xy[k] = c;
@@ -286,10 +316,16 @@ __device__ void WarpPatchGN(const float* I0, const float* I1, const float* gx, c
     }
 }
 
-__global__ void KPatchSearch(const float2* U, const float* I0, const float* I1, const float* gx, const float* gy,
-                             const float* xx, const float* yy, const float* xy, const float* sx, const float* sy, int w,
-                             int h, int ws, int hs, int stride, int iters, float2* S)
+__global__ void KPatchSearch(const float2* U, BatchIn in, const float* xx, const float* yy, const float* xy,
+                             const float* sx, const float* sy, int w, int h, int ws, int hs, int stride, int iters,
+                             float2* S)
 {
+    // one block per stripe (x) and flow (y)
+    const float* I0 = in.I0[blockIdx.y];
+    const float* I1 = in.I1[blockIdx.y];
+    const float* gx = in.gx[blockIdx.y];
+    const float* gy = in.gy[blockIdx.y];
+    const int pBase = blockIdx.y * ws * hs, uBase = blockIdx.y * w * h; // this flow's patches / pixels
     const int stripeRows = (hs + kStripes - 1) / kStripes;
     const int rs = min(blockIdx.x * stripeRows, hs), re = min(rs + stripeRows, hs);
     const int rows = re - rs;
@@ -309,8 +345,8 @@ __global__ void KPatchSearch(const float2* U, const float* I0, const float* I1, 
                     continue;
                 const int is = dir > 0 ? rs + r : re - 1 - r;
                 const int js = dir > 0 ? q : ws - 1 - q;
-                const int i = is * stride, j = js * stride, k = is * ws + js;
-                float2 best = pass == 0 ? U[(i + c) * w + j + c] : S[k];
+                const int i = is * stride, j = js * stride, k = pBase + is * ws + js;
+                float2 best = pass == 0 ? U[uBase + (i + c) * w + j + c] : S[k];
                 float minSSD = WarpPatchSSD(I0, I1, w, h, i, j, best, lane);
                 if (q > 0) // previous patch in this row
                 {
@@ -345,11 +381,14 @@ __global__ void KPatchSearch(const float2* U, const float* I0, const float* I1, 
 }
 
 // Dense motion: the patches covering each pixel, weighted by 1 / max(1, |error|).
-__global__ void KDensify(const float2* S, const float* I0, const float* I1, int w, int h, int ws, int stride, float2* U)
+__global__ void KDensify(const float2* S, BatchIn in, int w, int h, int ws, int hs, int stride, float2* U)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h)
         return;
+    const float* I0 = in.I0[blockIdx.z];
+    const float* I1 = in.I1[blockIdx.z];
+    const int pBase = blockIdx.z * ws * hs;
     const int endI = min(y / stride, (h - kPsz) / stride);
     const int startI = min(max(0, y - kPsz + stride) / stride, endI);
     const int endJ = min(x / stride, (w - kPsz) / stride);
@@ -359,7 +398,7 @@ __global__ void KDensify(const float2* S, const float* I0, const float* I1, int 
     for (int is = startI; is <= endI; ++is)
         for (int js = startJ; js <= endJ; ++js)
         {
-            const float2 s = S[is * ws + js];
+            const float2 s = S[pBase + is * ws + js];
             const float jm = fminf(fmaxf(x + s.x, 0.0f), w - 1.0f - 0.001f);
             const float im = fminf(fmaxf(y + s.y, 0.0f), h - 1.0f - 0.001f);
             const int jl = (int)jm, il = (int)im, ju = jl + 1, iu = il + 1;
@@ -370,7 +409,7 @@ __global__ void KDensify(const float2* S, const float* I0, const float* I1, int 
             sv += coef * s.y;
             sc += coef;
         }
-    U[y * w + x] = make_float2(su / sc, sv / sc);
+    U[blockIdx.z * w * h + y * w + x] = make_float2(su / sc, sv / sc);
 }
 
 // ------------------------------------------------- variational refinement
@@ -384,16 +423,19 @@ struct VarBufs
 };
 
 // Warp I1 by W; average with I0 and temporal difference.
-__global__ void KVarWarp(const float* I0, const float* I1, const float2* W, int w, int h, float* avg, float* Iz)
+__global__ void KVarWarp(BatchIn in, const float2* W, int w, int h, float* avg, float* Iz)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h)
         return;
-    const float2 u = W[y * w + x];
+    const float* I0 = in.I0[blockIdx.z];
+    const float* I1 = in.I1[blockIdx.z];
+    const int k = blockIdx.z * w * h + y * w + x;
+    const float2 u = W[k];
     const float wi = BilinearClamp(I1, w, h, x + u.x, y + u.y);
     const float i0 = I0[y * w + x];
-    avg[y * w + x] = 0.5f * (i0 + wi);
-    Iz[y * w + x] = wi - i0;
+    avg[k] = 0.5f * (i0 + wi);
+    Iz[k] = wi - i0;
 }
 
 // Central differences [-1 0 1] (Sobel ksize 1), replicated borders.
@@ -403,11 +445,11 @@ __global__ void KVarDeriv1(const float* avg, const float* Iz, int w, int h, floa
     if (x >= w || y >= h)
         return;
     const int xm = max(x - 1, 0), xp = min(x + 1, w - 1), ym = max(y - 1, 0), yp = min(y + 1, h - 1);
-    const int k = y * w + x;
-    Ix[k] = avg[y * w + xp] - avg[y * w + xm];
-    Iy[k] = avg[yp * w + x] - avg[ym * w + x];
-    Ixz[k] = Iz[y * w + xp] - Iz[y * w + xm];
-    Iyz[k] = Iz[yp * w + x] - Iz[ym * w + x];
+    const int o = blockIdx.z * w * h, k = o + y * w + x;
+    Ix[k] = avg[o + y * w + xp] - avg[o + y * w + xm];
+    Iy[k] = avg[o + yp * w + x] - avg[o + ym * w + x];
+    Ixz[k] = Iz[o + y * w + xp] - Iz[o + y * w + xm];
+    Iyz[k] = Iz[o + yp * w + x] - Iz[o + ym * w + x];
 }
 
 __global__ void KVarDeriv2(const float* Ix, const float* Iy, int w, int h, float* Ixx, float* Ixy, float* Iyy)
@@ -416,10 +458,10 @@ __global__ void KVarDeriv2(const float* Ix, const float* Iy, int w, int h, float
     if (x >= w || y >= h)
         return;
     const int xm = max(x - 1, 0), xp = min(x + 1, w - 1), ym = max(y - 1, 0), yp = min(y + 1, h - 1);
-    const int k = y * w + x;
-    Ixx[k] = Ix[y * w + xp] - Ix[y * w + xm];
-    Ixy[k] = Ix[yp * w + x] - Ix[ym * w + x];
-    Iyy[k] = Iy[yp * w + x] - Iy[ym * w + x];
+    const int o = blockIdx.z * w * h, k = o + y * w + x;
+    Ixx[k] = Ix[o + y * w + xp] - Ix[o + y * w + xm];
+    Ixy[k] = Ix[o + yp * w + x] - Ix[o + ym * w + x];
+    Iyy[k] = Iy[o + yp * w + x] - Iy[o + ym * w + x];
 }
 
 // Smoothness weight from the current motion (forward differences; 0 across the far borders).
@@ -428,11 +470,12 @@ __global__ void KVarSmoothWeight(const float2* tW, int w, int h, float* sw)
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h)
         return;
-    const float2 c = tW[y * w + x];
-    const float2 r = x + 1 < w ? tW[y * w + x + 1] : c;
-    const float2 d = y + 1 < h ? tW[(y + 1) * w + x] : c;
+    const int k = blockIdx.z * w * h + y * w + x;
+    const float2 c = tW[k];
+    const float2 r = x + 1 < w ? tW[k + 1] : c;
+    const float2 d = y + 1 < h ? tW[k + w] : c;
     const float ux = r.x - c.x, vx = r.y - c.y, uy = d.x - c.x, vy = d.y - c.y;
-    sw[y * w + x] = (kVrAlpha / 2) / sqrtf(ux * ux + vx * vx + uy * uy + vy * vy + kVrEps * kVrEps);
+    sw[k] = (kVrAlpha / 2) / sqrtf(ux * ux + vx * vx + uy * uy + vy * vy + kVrEps * kVrEps);
 }
 
 // Linear system of the current fixed-point iteration: data terms (colour and
@@ -442,7 +485,7 @@ __global__ void KVarSystem(VarBufs v, int w, int h)
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h)
         return;
-    const int k = y * w + x;
+    const int k = blockIdx.z * w * h + y * w + x;
     const float zeta2 = kVrZeta * kVrZeta, eps2 = kVrEps * kVrEps;
     const float Ix = v.Ix[k], Iy = v.Iy[k], Iz = v.Iz[k];
     const float Ixx = v.Ixx[k], Ixy = v.Ixy[k], Iyy = v.Iyy[k], Ixz = v.Ixz[k], Iyz = v.Iyz[k];
@@ -512,7 +555,7 @@ __global__ void KVarSor(VarBufs v, int w, int h, int colour)
     const int x = 2 * xh + ((y + colour) & 1);
     if (x >= w || y >= h)
         return;
-    const int k = y * w + x;
+    const int k = blockIdx.z * w * h + y * w + x;
     float su = 0, sv = 0;
     if (x > 0)
     {
@@ -546,19 +589,22 @@ __global__ void KVarSor(VarBufs v, int w, int h, int colour)
 
 __global__ void KVarUpdate(const float2* W, const float2* dW, int n, float2* tW)
 {
-    const int k = blockIdx.x * blockDim.x + threadIdx.x;
-    if (k >= n)
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
         return;
+    const int k = blockIdx.y * n + i; // one row of blocks per flow
     tW[k] = make_float2(W[k].x + dW[k].x, W[k].y + dW[k].y);
 }
 
 // ------------------------------------------------- resizing the motion
 // cv::resize INTER_LINEAR of a motion field, values times `mul`.
-__global__ void KResizeFlow(const float2* src, int sw, int sh, float2* dst, int dw, int dh, float mul)
+__global__ void KResizeFlow(const float2* src, int sw, int sh, BatchOut out, int dw, int dh, float mul)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= dw || y >= dh)
         return;
+    src += (size_t)blockIdx.z * sw * sh;
+    float2* dst = out.p[blockIdx.z];
     float fx = (x + 0.5f) * ((float)sw / dw) - 0.5f, fy = (y + 0.5f) * ((float)sh / dh) - 0.5f;
     fx = fminf(fmaxf(fx, 0.0f), (float)(sw - 1));
     fy = fminf(fmaxf(fy, 0.0f), (float)(sh - 1));
@@ -790,12 +836,18 @@ template <typename T> struct Buf
 class DisFlow
 {
 public:
-    static constexpr int kSlots = 4;
+    static constexpr int kSlots = 4; // frames of one call
+    // Prepared frames (analysis image, pyramid, gradients: ~6 MB each at
+    // 960 px) are kept, kPool of them, under the id the caller gives a frame.
+    // A frame that only feeds the motion (the one before A or after B, B
+    // itself on a source frame, the playback neighbour) and was prepared by
+    // an earlier call is then used again without being uploaded: see Bind.
+    static constexpr int kPool = 16;
 
     // Call with the engine's context current.
     void Release()
     {
-        for (Slot& s : slot_)
+        for (Slot& s : pool_)
         {
             for (auto& b : s.gray)
                 b.Release();
@@ -803,9 +855,13 @@ public:
                 b.Release();
             for (auto& b : s.gy)
                 b.Release();
-            s.colourRaw.Release();
             s.colour.Release();
+            s.id = 0;
+            s.bound = false;
         }
+        for (auto& c : cur_)
+            c = nullptr;
+        colourRaw_.Release();
         for (auto* b : {&xx_, &yy_, &xy_, &sx_, &sy_, &vIx_, &vIy_, &vIz_, &vIxx_, &vIxy_, &vIyy_, &vIxz_, &vIyz_,
                         &vAvg_, &a11_, &a12_, &a22_, &b1_, &b2_, &sw_})
             b->Release();
@@ -853,19 +909,78 @@ public:
     int Fh() const { return fh_; }
     double Scale() const { return scale_; }
 
-    // Frame (float BGRA on the GPU) -> slot: analysis image, colour, pyramid, gradients.
-    bool Prepare(int slot, const char* frame, size_t pitch, int W, int H, std::string* err)
+    // Start of an engine call (after Setup): no frames in the slots yet.
+    void BeginCall()
     {
-        Slot& s = slot_[slot];
+        for (Slot& s : pool_)
+            s.bound = false;
+        for (auto& c : cur_)
+            c = nullptr;
+        for (Raw& r : raw_)
+            r.valid = false;
+        nWanted_ = 0;
+    }
+
+    // Forget the kept frames (after a failed call: they may hold anything).
+    void Forget()
+    {
+        for (Slot& s : pool_)
+            s.id = 0;
+    }
+
+    // Puts the kept frame `id` into the slot, if it is there: prepared from a
+    // frame of W x H at the current analysis size, not long ago, and with the
+    // same fingerprint (`hash`, of pixels sampled from the host frame: an
+    // effect changed ahead of this one gives the same frame new content).
+    bool Bind(int slot, unsigned long long id, unsigned long long hash, int W, int H)
+    {
+        if (!id)
+            return false;
+        const auto now = std::chrono::steady_clock::now();
+        for (Slot& s : pool_)
+            if (!s.bound && s.id == id && s.hash == hash && s.W == W && s.H == H && s.fw == fw_ && s.fh == fh_ &&
+                s.finest == p_.finest && s.coarsest == coarsest_ && now - s.at < kPoolKeep)
+            {
+                s.bound = true;
+                s.used = ++use_;
+                cur_[slot] = &s;
+                return true;
+            }
+        return false;
+    }
+
+    // Frame (float BGRA on the GPU) -> slot: analysis image, colour, pyramid,
+    // gradients. id (0: none) / hash: what a later call's Bind finds it by.
+    bool Prepare(int slot, const char* frame, size_t pitch, int W, int H, unsigned long long id,
+                 unsigned long long hash, std::string* err)
+    {
+        // into this frame's older copy, else the entry unused the longest
+        Slot* pick = nullptr;
+        for (Slot& o : pool_)
+            if (id && !o.bound && o.id == id)
+            {
+                pick = &o;
+                break;
+            }
+        if (!pick)
+            for (Slot& o : pool_)
+                if (!o.bound && (!pick || o.used < pick->used))
+                    pick = &o;
+        Slot& s = *pick; // kPool > kSlots: one is always free
+        s.id = 0;
+        s.bound = true;
+        s.used = ++use_;
+        cur_[slot] = &s;
         for (Raw& r : raw_)
             if (r.from == slot || r.to == slot)
                 r.valid = false;
+        nWanted_ = 0;
         const size_t n0 = (size_t)fw_ * fh_;
-        if (!s.gray[0].Ensure(n0) || !s.colourRaw.Ensure(n0) || !s.colour.Ensure(n0))
+        if (!s.gray[0].Ensure(n0) || !colourRaw_.Ensure(n0) || !s.colour.Ensure(n0))
             return Fail(err, "out of GPU memory (motion)");
         const dim3 b(16, 16);
-        KAreaFrame<<<Grid2(fw_, fh_, b), b>>>(frame, pitch, W, H, fw_, fh_, s.gray[0].p, s.colourRaw.p);
-        KBox3<<<Grid2(fw_, fh_, b), b>>>(s.colourRaw.p, fw_, fh_, s.colour.p);
+        KAreaFrame<<<Grid2(fw_, fh_, b), b>>>(frame, pitch, W, H, fw_, fh_, s.gray[0].p, colourRaw_.p);
+        KBox3<<<Grid2(fw_, fh_, b), b>>>(colourRaw_.p, fw_, fh_, s.colour.p);
         for (int i = p_.finest; i <= coarsest_; ++i)
         {
             const size_t n = (size_t)lw_[i] * lh_[i];
@@ -880,6 +995,15 @@ public:
             }
             KSobel<<<Grid2(lw_[i], lh_[i], b), b>>>(s.gray[i].p, lw_[i], lh_[i], s.gx[i].p, s.gy[i].p);
         }
+        s.id = id;
+        s.hash = hash;
+        s.W = W;
+        s.H = H;
+        s.fw = fw_;
+        s.fh = fh_;
+        s.finest = p_.finest;
+        s.coarsest = coarsest_;
+        s.at = std::chrono::steady_clock::now();
         return true;
     }
 
@@ -926,40 +1050,110 @@ public:
         return Store(f2_.p, a, refineEdges, weight, false, dst, dstPitch, err);
     }
 
+    // Raw motion a later Compute / ComputeTwoSided of this call will ask
+    // for: the first that needs one of them has all of them estimated in one
+    // batch (see BatchIn). Call after the slots' Prepare.
+    void Want(int from, int to)
+    {
+        for (int i = 0; i < nWanted_; ++i)
+            if (wanted_[i][0] == from && wanted_[i][1] == to)
+                return;
+        if (nWanted_ < kMaxBatch)
+        {
+            wanted_[nWanted_][0] = from;
+            wanted_[nWanted_][1] = to;
+            ++nWanted_;
+        }
+    }
+
+    // ... what ComputeTwoSided(a, next, prev) will ask for.
+    void WantTwoSided(int a, int next, int prev)
+    {
+        if (next >= 0)
+            Want(a, next);
+        if (prev >= 0)
+            Want(a, prev);
+        if (next >= 0 && prev >= 0)
+        {
+            Want(next, a);
+            Want(prev, a);
+        }
+    }
+
     // Test hook: raw motion from -> to (analysis pixels, no clean-up).
     const float2* RawFlow(int from, int to, std::string* err)
     {
-        Raw* slot = nullptr;
         for (Raw& r : raw_)
             if (r.valid && r.from == from && r.to == to)
                 return r.buf.p;
-        for (Raw& r : raw_) // a free entry, else the oldest
-            if (!r.valid && (!slot || r.stamp < slot->stamp))
-                slot = &r;
-        if (!slot)
+        // this one and whatever else was announced and isn't there yet
+        int pairs[kMaxBatch][2] = {{from, to}};
+        int n = 1;
+        for (int i = 0; i < nWanted_ && n < kMaxBatch; ++i)
+        {
+            bool have = wanted_[i][0] == from && wanted_[i][1] == to;
+            for (const Raw& r : raw_)
+                have = have || (r.valid && r.from == wanted_[i][0] && r.to == wanted_[i][1]);
+            if (!have)
+            {
+                pairs[n][0] = wanted_[i][0];
+                pairs[n][1] = wanted_[i][1];
+                ++n;
+            }
+        }
+        nWanted_ = 0;
+        // an entry for each: free ones first, then the oldest
+        Raw* entry[kMaxBatch] = {};
+        float2* out[kMaxBatch] = {};
+        int fromSlot[kMaxBatch], toSlot[kMaxBatch];
+        for (int i = 0; i < n; ++i)
+        {
+            auto taken = [&](const Raw* r) {
+                for (int j = 0; j < i; ++j)
+                    if (entry[j] == r)
+                        return true;
+                return false;
+            };
+            Raw* pick = nullptr;
             for (Raw& r : raw_)
-                if (!slot || r.stamp < slot->stamp)
-                    slot = &r;
-        if (!slot->buf.Ensure((size_t)fw_ * fh_))
-            return Fail(err, "out of GPU memory (motion)"), nullptr;
-        if (!Estimate(from, to, slot->buf.p, err))
+                if (!r.valid && !taken(&r) && (!pick || r.stamp < pick->stamp))
+                    pick = &r;
+            if (!pick)
+                for (Raw& r : raw_)
+                    if (!taken(&r) && (!pick || r.stamp < pick->stamp))
+                        pick = &r;
+            pick->valid = false;
+            if (!pick->buf.Ensure((size_t)fw_ * fh_))
+                return Fail(err, "out of GPU memory (motion)"), nullptr;
+            entry[i] = pick;
+            out[i] = pick->buf.p;
+            fromSlot[i] = pairs[i][0];
+            toSlot[i] = pairs[i][1];
+        }
+        if (!Estimate(fromSlot, toSlot, out, n, err))
             return nullptr;
-        slot->from = from;
-        slot->to = to;
-        slot->valid = true;
-        slot->stamp = ++stamp_;
-        return slot->buf.p;
+        for (int i = 0; i < n; ++i)
+        {
+            entry[i]->from = fromSlot[i];
+            entry[i]->to = toSlot[i];
+            entry[i]->valid = true;
+            entry[i]->stamp = ++stamp_;
+        }
+        return out[0];
     }
 
 private:
-    // DIS from slot `from` to slot `to` into out (analysis size and pixels).
-    bool Estimate(int from, int to, float2* out, std::string* err)
+    // DIS from slot from[k] to slot to[k] into out[k] (analysis size and
+    // pixels), for `count` flows at once (see BatchIn).
+    bool Estimate(const int* from, const int* to, float2* const* out, int count, std::string* err)
     {
-        const Slot& A = slot_[from];
-        const Slot& B = slot_[to];
+        for (int k = 0; k < count; ++k)
+            if (!cur_[from[k]] || !cur_[to[k]])
+                return Fail(err, "motion asked between frames that were not prepared");
         const int fin = p_.finest;
-        const size_t nf = (size_t)lw_[fin] * lh_[fin];
-        const size_t np = (size_t)(1 + (lw_[fin] - kPsz) / p_.stride) * (1 + (lh_[fin] - kPsz) / p_.stride);
+        const size_t nf = (size_t)count * lw_[fin] * lh_[fin];
+        const size_t np =
+            (size_t)count * (1 + (lw_[fin] - kPsz) / p_.stride) * (1 + (lh_[fin] - kPsz) / p_.stride);
         bool ok = S_.Ensure(np) && U_[0].Ensure(nf) && U_[1].Ensure(nf);
         for (auto* q : {&xx_, &yy_, &xy_, &sx_, &sy_})
             ok = ok && q->Ensure(np);
@@ -981,24 +1175,38 @@ private:
             const int ws = 1 + (w - kPsz) / p_.stride, hs = 1 + (h - kPsz) / p_.stride;
             float2* U = U_[i & 1].p;
             if (i == coarsest_)
-                cudaMemsetAsync(U, 0, (size_t)w * h * sizeof(float2));
-            const float* I0 = A.gray[i].p;
-            const float* I1 = B.gray[i].p;
-            KStructure<<<Grid2(ws, hs, b), b>>>(A.gx[i].p, A.gy[i].p, w, ws, hs, p_.stride, xx_.p, yy_.p, xy_.p, sx_.p,
-                                                 sy_.p);
+                cudaMemsetAsync(U, 0, (size_t)count * w * h * sizeof(float2));
+            BatchIn in = {};
+            for (int k = 0; k < count; ++k)
+            {
+                in.I0[k] = cur_[from[k]]->gray[i].p;
+                in.I1[k] = cur_[to[k]]->gray[i].p;
+                in.gx[k] = cur_[from[k]]->gx[i].p;
+                in.gy[k] = cur_[from[k]]->gy[i].p;
+            }
+            KStructure<<<Batched(Grid2(ws, hs, b), count), b>>>(in, w, ws, hs, p_.stride, xx_.p, yy_.p, xy_.p, sx_.p,
+                                                                 sy_.p);
             const int stripeRows = (hs + kStripes - 1) / kStripes;
-            KPatchSearch<<<kStripes, 32 * std::min(stripeRows, 32)>>>(U, I0, I1, A.gx[i].p, A.gy[i].p, xx_.p, yy_.p,
-                                                                      xy_.p, sx_.p, sy_.p, w, h, ws, hs, p_.stride,
-                                                                      iters, S_.p);
-            KDensify<<<Grid2(w, h, b), b>>>(S_.p, I0, I1, w, h, ws, p_.stride, U);
+            KPatchSearch<<<dim3(kStripes, count), 32 * std::min(stripeRows, 32)>>>(
+                U, in, xx_.p, yy_.p, xy_.p, sx_.p, sy_.p, w, h, ws, hs, p_.stride, iters, S_.p);
+            KDensify<<<Batched(Grid2(w, h, b), count), b>>>(S_.p, in, w, h, ws, hs, p_.stride, U);
             if (p_.varIter > 0)
-                Refine(I0, I1, U, w, h);
+                Refine(in, U, w, h, count);
             if (i > fin)
-                KResizeFlow<<<Grid2(lw_[i - 1], lh_[i - 1], b), b>>>(U, w, h, U_[(i - 1) & 1].p, lw_[i - 1], lh_[i - 1],
-                                                                     2.0f);
+            {
+                BatchOut down = {};
+                for (int k = 0; k < count; ++k)
+                    down.p[k] = U_[(i - 1) & 1].p + (size_t)k * lw_[i - 1] * lh_[i - 1];
+                KResizeFlow<<<Batched(Grid2(lw_[i - 1], lh_[i - 1], b), count), b>>>(U, w, h, down, lw_[i - 1],
+                                                                                     lh_[i - 1], 2.0f);
+            }
         }
         // to the analysis size, in analysis pixels
-        KResizeFlow<<<Grid2(fw_, fh_, b), b>>>(U_[fin & 1].p, lw_[fin], lh_[fin], out, fw_, fh_, (float)(1 << fin));
+        BatchOut dst = {};
+        for (int k = 0; k < count; ++k)
+            dst.p[k] = out[k];
+        KResizeFlow<<<Batched(Grid2(fw_, fh_, b), count), b>>>(U_[fin & 1].p, lw_[fin], lh_[fin], dst, fw_, fh_,
+                                                               (float)(1 << fin));
         return true;
     }
 
@@ -1017,7 +1225,7 @@ private:
                 return Fail(err, "out of GPU memory (motion)");
             KEdgeFlagQ<<<Grid2(qw, qh, b), b>>>(f, fw_, fh_, qw, qh, flagQ_[0].p);
             KDilateQ<<<Grid2(qw, qh, b), b>>>(flagQ_[0].p, qw, qh, kReach / 4 + 1, flagQ_[1].p);
-            KEdgeRefine<<<Grid2(fw_, fh_, b), b>>>(f, slot_[colourSlot].colour.p, flagQ_[1].p, fw_, fh_, qw, qh, f1_.p);
+            KEdgeRefine<<<Grid2(fw_, fh_, b), b>>>(f, cur_[colourSlot]->colour.p, flagQ_[1].p, fw_, fh_, qw, qh, f1_.p);
             result = f1_.p;
         }
         KStoreFlow<<<Grid2(fw_, fh_, b), b>>>(result, fw_, fh_, (float)(weight / scale_), accumulate ? 1 : 0, dst,
@@ -1028,10 +1236,20 @@ private:
     struct Slot
     {
         Buf<float> gray[kMaxLevels], gx[kMaxLevels], gy[kMaxLevels];
-        Buf<uchar4> colourRaw, colour;
+        Buf<uchar4> colour;
+        // what it was prepared from (see Bind); id 0: nothing to find
+        unsigned long long id = 0, hash = 0;
+        int W = 0, H = 0, fw = 0, fh = 0, finest = 0, coarsest = 0;
+        std::chrono::steady_clock::time_point at;
+        unsigned used = 0;  // order of use (least recently used goes first)
+        bool bound = false; // in a slot of the current call
     };
+    // A kept frame serves neighbouring output frames, which render within a
+    // second or two of each other; past this it is prepared afresh.
+    static constexpr std::chrono::seconds kPoolKeep{4};
 
     static dim3 Grid2(int w, int h, dim3 b) { return dim3((w + b.x - 1) / b.x, (h + b.y - 1) / b.y); }
+    static dim3 Batched(dim3 g, int count) { return dim3(g.x, g.y, count); } // one layer of blocks per flow
 
     static bool Fail(std::string* err, const char* msg)
     {
@@ -1046,16 +1264,17 @@ private:
                 a22_.p, b1_.p,  b2_.p,  sw_.p,   W_.p,    dW_.p,   tW_.p};
     }
 
-    // Variational refinement of U (in place) at one level.
-    void Refine(const float* I0, const float* I1, float2* U, int w, int h)
+    // Variational refinement of U (in place) at one level, `count` flows.
+    void Refine(const BatchIn& in, float2* U, int w, int h, int count)
     {
-        const dim3 b(16, 16), g = Grid2(w, h, b), gh = Grid2((w + 1) / 2, h, b);
+        const dim3 b(16, 16), g = Batched(Grid2(w, h, b), count), gh = Batched(Grid2((w + 1) / 2, h, b), count);
         const int n = w * h;
+        const size_t all = (size_t)count * n;
         VarBufs v = Vars();
-        cudaMemcpyAsync(v.W, U, n * sizeof(float2), cudaMemcpyDeviceToDevice);
-        cudaMemcpyAsync(v.tW, U, n * sizeof(float2), cudaMemcpyDeviceToDevice);
-        cudaMemsetAsync(v.dW, 0, n * sizeof(float2));
-        KVarWarp<<<g, b>>>(I0, I1, v.W, w, h, v.avg, v.Iz);
+        cudaMemcpyAsync(v.W, U, all * sizeof(float2), cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(v.tW, U, all * sizeof(float2), cudaMemcpyDeviceToDevice);
+        cudaMemsetAsync(v.dW, 0, all * sizeof(float2));
+        KVarWarp<<<g, b>>>(in, v.W, w, h, v.avg, v.Iz);
         KVarDeriv1<<<g, b>>>(v.avg, v.Iz, w, h, v.Ix, v.Iy, v.Ixz, v.Iyz);
         KVarDeriv2<<<g, b>>>(v.Ix, v.Iy, w, h, v.Ixx, v.Ixy, v.Iyy);
         for (int it = 0; it < p_.varIter; ++it)
@@ -1067,16 +1286,19 @@ private:
                 KVarSor<<<gh, b>>>(v, w, h, 0);
                 KVarSor<<<gh, b>>>(v, w, h, 1);
             }
-            KVarUpdate<<<(n + 255) / 256, 256>>>(v.W, v.dW, n, v.tW);
+            KVarUpdate<<<dim3((n + 255) / 256, count), 256>>>(v.W, v.dW, n, v.tW);
         }
-        cudaMemcpyAsync(U, v.tW, n * sizeof(float2), cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(U, v.tW, all * sizeof(float2), cudaMemcpyDeviceToDevice);
     }
 
     Params p_ = Preset(1);
     double scale_ = 1.0;
     int fw_ = 0, fh_ = 0, coarsest_ = 0;
     int lw_[kMaxLevels] = {}, lh_[kMaxLevels] = {};
-    Slot slot_[kSlots];
+    Slot pool_[kPool];
+    Slot* cur_[kSlots] = {}; // the frames of the current call
+    unsigned use_ = 0;
+    Buf<uchar4> colourRaw_; // scratch: the analysis-size colour before smoothing
     Buf<float> xx_, yy_, xy_, sx_, sy_;
     Buf<float> vIx_, vIy_, vIz_, vIxx_, vIxy_, vIyy_, vIxz_, vIyz_, vAvg_, a11_, a12_, a22_, b1_, b2_, sw_;
     Buf<float2> S_, U_[2], W_, dW_, tW_, f0_, f1_, f2_;
@@ -1088,8 +1310,10 @@ private:
         unsigned stamp = 0;
         Buf<float2> buf;
     };
-    Raw raw_[6]; // raw motion of this call, by (from, to): A->B is shared by A's and B's two-sided motion
+    Raw raw_[kMaxBatch]; // raw motion of this call, by (from, to): A->B is shared by A's and B's two-sided motion
     unsigned stamp_ = 0;
+    int wanted_[kMaxBatch][2] = {}; // announced with Want, not estimated yet
+    int nWanted_ = 0;
     Buf<unsigned char> flagQ_[2];
 };
 

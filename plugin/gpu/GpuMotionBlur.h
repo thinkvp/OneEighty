@@ -34,6 +34,7 @@ struct Stats
     // the engine (other calls), for the host's exclusive access to the device,
     // uploads, download
     double lockMs = 0, acquireMs = 0, uploadMs = 0, downloadMs = 0;
+    int framesReused = 0; // motion-only frames taken from an earlier call instead of uploaded (HostImage::id)
 };
 
 // Motion estimated on the GPU (Quality Normal / High): the CPU path
@@ -43,7 +44,7 @@ struct Stats
 struct FlowSettings
 {
     int flowWidth = 960;     // analysis width
-    int preset = 1;          // cv::DISOpticalFlow preset: 0 ultrafast, 1 fast (Normal), 2 medium (High)
+    int preset = 1;          // cv::DISOpticalFlow preset: 0 ultrafast, 1 fast, 2 medium (what the effect uses)
     bool refineEdges = true; // motion-boundary clean-up (RefineFlowEdges)
     // Motion of a frame from both neighbours (the previous and the next
     // frame, each checked forward and backward): where an object is about
@@ -62,6 +63,13 @@ struct HostImage
     int width = 0, height = 0;
     bool argb = false;    // 8-bit only: byte order A,R,G,B instead of B,G,R,A
     bool isFloat = false; // 4 x float32 B,G,R,A (Premiere 32-bit), copied as is: no clamping
+    // Optional, for the *GpuFlow calls: a number that names this frame's
+    // content (the same source frame of the same clip gets the same id in
+    // every call; 0 = none). A frame that only feeds the motion and that the
+    // engine prepared in an earlier call is then not uploaded again (CUDA
+    // engine; it also checks a fingerprint of the pixels, so new content
+    // under an old id is noticed).
+    unsigned long long id = 0;
 };
 
 // Motion field: 2 x float32 per vector, velocity in full-res pixels per source

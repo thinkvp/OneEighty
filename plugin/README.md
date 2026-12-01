@@ -13,6 +13,7 @@ whenever Premiere would drop frames: clips at 100% speed, and slowed-down files
 | **Shutter angle** | Look to simulate at the timeline rate (default 180°; 360° = maximum smear). Slider 90–360 (typed 0–720): at or below the footage's own exposure (source angle × timeline fps ÷ source frames per timeline second) `BlurHalfWidth` returns 0. |
 | **Quality** | **Normal** (default): motion estimated with DIS optical flow at 960 px wide (MEDIUM preset), on the GPU with the blur (OpenCV DIS on the CPU when there's no GPU engine). **High**: the shutter integrated from RIFE in-between frames (6 by default, see below); falls back to Normal without a GPU engine, Vulkan or the model. Until v0.10 this was Normal (DIS FAST) / High (DIS MEDIUM) / Extra High (RIFE): with motion on the GPU, FAST saved ~4 ms per UHD frame for 0.4 dB, so it went. |
 | **Exact frame timing** | On (default): each output frame is built at its exact timeline moment from the two source frames either side, so motion advances evenly (removes the 2/3-frame judder of 59.94p → 25p). Off: Premiere's own frame choice, blur only. No visible difference for 50p → 25p. |
+| *Advanced* ▸ Fast playback | On (default): during playback and at reduced resolution (1/2, 1/4) the frame is built from Premiere's own frame and the neighbouring output frame the effect kept a copy of, with no extra source frames fetched (each fetch costs ~0.5 s on long-GOP footage). Less exact than the full path, so paused frames, rendered previews and exports never use it. Off: every frame takes the full path. Premiere only (see `PreviewFrame` in OneEighty.cpp). |
 | *Advanced* ▸ High samples | RIFE in-between frames averaged per output frame, one network pass each (default 6; slider 2–16, typed up to 32). RIFE time scales with it; below ~4 a fast object's streak can break into steps. Quality High only. |
 | *Advanced* ▸ High analysis size | Size RIFE works at: 540p · 720p · **1080p** (default) · 1440p, as a pixel budget (the frame is never scaled up). RIFE time scales roughly with pixel count; below 1080p cost 0.9–1.5 dB on the UHD tests (softer edges on fast motion). Quality High only. |
 | *Advanced* ▸ Source shutter angle | Shutter the footage was shot with (default 180°). |
@@ -53,7 +54,11 @@ last step is `mask × warp(frame0) + (1 − mask) × warp(frame1)`): the warping
 blending are done in CUDA on the original frames (`KRifeAccum`), so 10-bit /
 log / 32-bit float footage keeps full precision and values above 1.0 pass
 through (float and 8-bit renders agree to 102 dB; input ×1.5 → output max
-1.500). RIFE sees an RGB copy clamped to 0..1, scaled to at most ~2.1 MP.
+1.500). RIFE sees an RGB copy clamped to 0..1, scaled to about 2.1 MP: a
+whole-number reduction when one lands near the budget (UHD → exactly
+1920 × 1080, `AnalysisSize` in `RifeFlow.cpp`), which OpenCV scales several
+times faster than an odd ratio. All segments of an output frame go to RIFE in
+one call, so each frame is scaled and handed to the GPU once.
 
 ## How it works
 
@@ -86,6 +91,19 @@ through (float and 8-bit renders agree to 102 dB; input ×1.5 → output max
    shutter time (long smears sampled from downscaled copies), A blurred at the
    output time and B likewise, blended by closeness. CUDA when available
    (`gpu/GpuMotionBlur.cu`), else OpenCV (`MotionBlur.cpp`).
+
+**Shot changes inside a clip** (footage edited before it reached the timeline,
+a nested sequence): with exact timing, A and B either side of a cut were
+blended into a double exposure (59.94p → 25p), and Quality High morphed one
+shot into the other (50p too). `FindCuts` (`MotionBlur.cpp`) compares the
+sampled difference A–B with the differences next to it (P–A, B–N): a cut
+stands at least 4× above them (and above 8 of 255); a fast pan or a flash
+raises its neighbours too. Then the nearer frame is rendered alone, blurred
+along the motion of its own shot, and a frame before A / after B that belongs
+to another shot is left out of the motion. The debug log marks such frames
+(`cut between A and B`, `cut before A`, `cut after B`). Checked on test clips
+with a hard cut (`oe_gpu_offline`, `OE_CUTS=0` for the old behaviour), not yet
+on real edited footage.
 
 **Bit depth.** The effect declares 32-bit float BGRA to Premiere (preferred),
 then 8-bit BGRA, so it shows Premiere's 32-bit badge and doesn't force a clip
@@ -167,7 +185,54 @@ Same accuracy (`validate_cadence.py`): 59.94p MEDIUM 38.64 dB (CPU motion
 The debug log shows `gpu motion` ms; if it fails the effect uses the CPU
 motion and logs why.
 
+**GPU engine throughput** (Dec 2026, `gpu/GpuMotionBlur.cu`,
+`gpu/DisFlowCuda.cuh`; CUDA only so far). Premiere renders a dozen frames in
+parallel but the engine takes one call at a time, so the time a call holds it
+sets the pace wherever decoding doesn't.
+- *Motion estimates in one batch.* An output frame needs four (on a source
+  frame) to six raw motion estimates. One after another they took ~4.5 ms
+  each on an RTX 4070 and a 5070 Ti alike: ~380 small kernel launches and a
+  patch search that is serial by nature, not arithmetic. The kernels now take
+  the flow's index from the grid (`BatchIn`), so all of a frame's estimates
+  share one set of launches. Same output, byte for byte.
+- *Frames that only feed the motion aren't uploaded twice.* The blur reads A
+  (and B between source frames); the frame before A, the one after B, B on a
+  source frame and the playback neighbour are only reduced to the 960 px
+  analysis image. Each frame carries an id (`HostImage::id`: effect instance
+  + source frame) and the engine keeps the last 16 prepared analysis frames
+  (~6 MB each), so such a frame prepared by a neighbouring output frame's
+  render is used from there. A fingerprint of 4096 sampled pixels guards
+  against new content under an old id (an effect changed ahead of this one);
+  entries expire after 4 s. Same output.
+- *Buffers keep their memory* across frame sizes (full frames, 1/2 and 1/4
+  playback and thumbnails alternate within a session).
+
+Offline (`oe_gpu_offline`, RTX 5070 Ti, UHD, own CUDA context; "whole call" =
+uploads + GPU + download, i.e. how long the engine is held):
+
+| per output frame | motion before | after | whole call before | after |
+|---|---|---|---|---|
+| Normal, 8-bit, 50p → 25p (4 estimates) | 17.5 ms | 5.6 ms | 32.5 ms | 18.5 ms |
+| Normal, 8-bit, 59.94p → 25p (6 estimates) | 26.6 ms | 6.5 ms | 49.7 ms | 27.2 ms |
+| Normal, 32-bit float, 50p → 25p | 18.0 ms | 5.7 ms | 57.7 ms | 36.4 ms |
+| Normal, 32-bit float, 59.94p → 25p | 26.5 ms | 6.7 ms | 80.2 ms | 51.2 ms |
+| Fast playback, 8-bit (1 estimate) | 5.3 ms | 4.8 ms | 18.2 ms | 15.5 ms |
+
+(The test clip moves a lot: the blur itself is 5-11 ms of each whole call
+here, ~1 ms on ordinary footage. In Premiere, uploads and the download are
+slower than offline: ~6 ms per 8-bit UHD frame and ~16 ms in float in a
+Nov 2026 log, so the skipped upload counts for more there.)
+
+**Fast playback** keeps a copy of every input frame; its buffers are now
+reused (a fresh 33 MB allocation per frame on a dozen threads cost 25-75 ms
+in a Nov 2026 log, more than the copy itself) and a short-lived clean-up
+thread frees them ~1.5 s after playback stops (before, up to 24 UHD frames
+stayed until the next playback).
+
 **Tried, not adopted:**
+- *Rounding RIFE's sample times so its time maps repeat on 59.94p → 25p*
+  (they only repeat on 2:1 cadences): ~6 ms per frame saved, but every sample
+  moves by up to 1/128 frame. Left exact.
 - *NVIDIA optical-flow hardware for motion* (the "Fast" quality up to v0.7):
   scored well on smooth synthetic textures but mis-tracked fine repeating
   patterns (checked shirts), and wasn't faster in Premiere because fetching

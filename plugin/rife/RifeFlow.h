@@ -26,6 +26,14 @@ struct Field
     std::shared_ptr<void> keep; // owns the buffers flow / mask may point into
 };
 
+// The fields wanted between one pair of frames.
+struct Segment
+{
+    int a = 0, b = 1;          // indices into the frames given to Estimate
+    std::vector<float> ts;     // times between them, 0..1 (0 = a)
+    std::vector<Field> fields; // out: one per time
+};
+
 class Engine
 {
 public:
@@ -34,13 +42,19 @@ public:
     static std::unique_ptr<Engine> Create(const std::wstring& modelDir, std::string* err);
     virtual ~Engine() = default;
 
-    // Interpolation fields between frames a and b (BGRA, 8-bit or float, same
-    // size) for each time t in ts (0..1, 0 = a). maxPixels: the analysis size is
-    // the frame scaled down (never up) to at most this many pixels. Thread-safe
-    // (serialised).
-    virtual bool Estimate(const cv::Mat& a, const cv::Mat& b, const ChannelOrder& order, int maxPixels,
-                          const std::vector<float>& ts, std::vector<Field>* out, std::string* err) = 0;
+    // Interpolation fields for each segment: between frames[a] and frames[b]
+    // (BGRA, 8-bit or float, all the same size; entries no segment uses may be
+    // null) at each of its times. One call for all segments of an output
+    // frame, so a frame two segments share (A sits in (P, A) and (A, B)) is
+    // scaled down and handed to the GPU once. maxPixels: the analysis size is
+    // the frame scaled down (never up) to about this many pixels (see
+    // AnalysisSize). Thread-safe (the GPU part is serialised).
+    virtual bool Estimate(const cv::Mat* const* frames, int nFrames, const ChannelOrder& order, int maxPixels,
+                          Segment* segs, int nSegs, std::string* err) = 0;
 };
+
+// The size RIFE works at for a frame of W x H and a budget of maxPixels.
+void AnalysisSize(int W, int H, int maxPixels, int* aw, int* ah);
 
 // Folder of the model next to the plugin binary (<plugin dir>\rife-v4.6).
 std::wstring DefaultModelDir();

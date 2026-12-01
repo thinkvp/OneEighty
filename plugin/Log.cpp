@@ -27,7 +27,7 @@ FILE* OpenAppend(const std::filesystem::path& p)
 void Log(const char* fmt, ...)
 {
     std::lock_guard<std::mutex> lock(gLogMutex);
-    if (gLogLines >= kMaxLogLines)
+    if (gLogLines > kMaxLogLines)
         return;
     static const std::filesystem::path path = platform::LogPath();
     if (path.empty())
@@ -38,10 +38,17 @@ void Log(const char* fmt, ...)
     int h, m, s, ms;
     platform::LocalTime(&h, &m, &s, &ms);
     fprintf(f, "%02d:%02d:%02d.%03d [t%05lu] ", h, m, s, ms, platform::ThreadId() % 100000);
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
+    if (gLogLines == kMaxLogLines)
+        // say so, rather than leave a log that just ends
+        fprintf(f, "log limit reached (%d lines this session): nothing more is written until the host restarts",
+                kMaxLogLines);
+    else
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+    }
     fputc('\n', f);
     fclose(f);
     ++gLogLines;

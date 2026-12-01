@@ -9,7 +9,7 @@
 # ../sdk/ae (the same SDK download as Windows; it carries the Mac headers).
 #
 # GPU: Metal (gpu/MetalMotionBlur.mm, the port of gpu/GpuMotionBlur.cu).
-# Quality Extra High: RIFE through ncnn on Vulkan, which MoltenVK runs on Metal;
+# Quality High: RIFE through ncnn on Vulkan, which MoltenVK runs on Metal;
 # libMoltenVK.dylib and the model ship inside the bundle (Contents/Frameworks,
 # Contents/Resources/rife-v4.6).
 cmake_minimum_required(VERSION 3.21)
@@ -119,7 +119,7 @@ target_link_libraries(OneEighty PRIVATE oe_gpu oe_motion oe_platform)
 # otherwise be exported too, and dyld then binds the plugin's calls to weak
 # glslang symbols (template instantiations such as
 # TIntermediate::addSwizzle<int>) to Premiere's different version: Quality
-# Extra High crashed compiling its first shader. Unexported, they bind locally.
+# Quality High crashed compiling its first shader. Unexported, they bind locally.
 target_link_options(OneEighty PRIVATE -Wl,-dead_strip
     -Wl,-exported_symbol,_EffectMain -Wl,-exported_symbol,_PluginDataEntryFunction2)
 set_target_properties(OneEighty PROPERTIES

@@ -53,21 +53,28 @@ bool RenderShutter(Engine& rife, gpu::Engine& gpu, const ShutterFrames& f, const
         return index[k];
     };
 
-    std::vector<Field> fields[3];
+    // every segment in one call: each frame is prepared for RIFE once
+    Segment segs[3];
+    int nSegs = 0;
+    for (int seg = -1; seg <= 1; ++seg)
+    {
+        if (ts[seg + 1].empty())
+            continue;
+        segs[nSegs].a = seg + 1; // indices into src
+        segs[nSegs].b = seg + 2;
+        segs[nSegs].ts = std::move(ts[seg + 1]);
+        ++nSegs;
+    }
     std::vector<gpu::TimeSample> samples;
     ShutterStats st;
     const auto t0 = Clock::now();
-    for (int seg = -1; seg <= 1; ++seg)
+    if (!rife.Estimate(src, 4, order, maxPixels, segs, nSegs, err))
+        return false;
+    st.pairs = nSegs;
+    for (int i = 0; i < nSegs; ++i)
     {
-        std::vector<float>& tl = ts[seg + 1];
-        if (tl.empty())
-            continue;
-        const int k0 = seg + 1, k1 = seg + 2; // indices into src
-        if (!rife.Estimate(*src[k0], *src[k1], order, maxPixels, tl, &fields[seg + 1], err))
-            return false;
-        ++st.pairs;
-        const int i0 = use(k0), i1 = use(k1);
-        for (const Field& fl : fields[seg + 1])
+        const int i0 = use(segs[i].a), i1 = use(segs[i].b);
+        for (const Field& fl : segs[i].fields)
         {
             gpu::TimeSample s;
             s.frame0 = i0;

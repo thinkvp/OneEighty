@@ -29,6 +29,12 @@
 //   OE_BOTTOMUP=1  frames and output with rows bottom-up in memory (negative
 //                  row bytes, as Premiere hands some footage); must match a
 //                  normal run byte for byte
+//   OE_CUTS=0      no shot-change handling (default: as the effect, see
+//                  oe::FindCuts: across a cut the nearer frame alone)
+//   OE_IDS=0       frames without ids: every frame is uploaded in every call
+//                  (default: each source frame carries its number as id, so
+//                  the engine reuses motion-only frames it has prepared; the
+//                  output must be the same either way)
 //   OE_STACK_KB=n  (macOS) run everything on a thread with an n KB stack;
 //                  512 = Premiere's render threads (see LargeStack.h)
 #include "../LargeStack.h"
@@ -221,18 +227,40 @@ int Run(int argc, char** argv)
     cv::Mat outUp(out.size(), out.type());
     unsigned char* const outPtr = bottomUp ? outUp.data + (size_t)(H - 1) * outUp.step : out.data;
     const size_t outStep = bottomUp ? (size_t)(-(ptrdiff_t)outUp.step) : out.step;
+    const bool ids = Env("OE_IDS") != '0';
+    const bool cutGuard = Env("OE_CUTS") != '0';
     auto host = [&](const cv::Mat& m) {
+        const unsigned long long id = ids ? (unsigned long long)(&m - src.data()) + 1 : 0;
         if (bottomUp)
         {
             const cv::Mat& f = srcUp[&m - src.data()];
             return oe::gpu::HostImage{f.data + (size_t)(f.rows - 1) * f.step, (size_t)(-(ptrdiff_t)f.step), f.cols,
-                                      f.rows, argb && !useFloat, useFloat};
+                                      f.rows, argb && !useFloat, useFloat, id};
         }
-        return oe::gpu::HostImage{m.data, m.step, m.cols, m.rows, argb && !useFloat, useFloat};
+        return oe::gpu::HostImage{m.data, m.step, m.cols, m.rows, argb && !useFloat, useFloat, id};
+    };
+    int cutFrames = 0, cutSides = 0;
+    // A and B are different shots: the nearer frame alone, with one-sided
+    // motion from its own shot's neighbour (as the effect does it).
+    auto renderCut = [&](long A, double a, oe::gpu::Stats* st, std::string* e) {
+        const bool useA = a < 0.5;
+        const long c = useA ? A : A + 1, nb = useA ? A - 1 : A + 2;
+        oe::gpu::FlowSettings f1 = fs;
+        f1.twoSided = false;
+        oe::gpu::Settings s1 = s;
+        s1.layered = true;
+        ++cutFrames;
+        if (nb < 0 || nb >= (long)src.size())
+        {
+            (bottomUp ? srcUp[c] : src[c]).copyTo(bottomUp ? outUp : out);
+            return true;
+        }
+        const oe::gpu::HostImage hc = host(src[c]), hnb = host(src[nb]);
+        return eng->ProcessGpuFlow(useA ? &hnb : nullptr, hc, useA ? nullptr : &hnb, f1, outPtr, outStep, s1, st, e);
     };
     const double r = srcFps / outFps;
-    double disMs = 0, gpuMs = 0, outMax = 0, above1 = 0, comps = 0;
-    int k = 0, timed = 0;
+    double disMs = 0, gpuMs = 0, outMax = 0, above1 = 0, comps = 0, wallMs = 0;
+    int k = 0, timed = 0, reused = 0;
     for (;; ++k)
     {
         oe::gpu::Stats st;
@@ -289,9 +317,20 @@ int Run(int argc, char** argv)
                 f.P = &src[A - 1];
             if (A + 2 < (long)src.size() && oe::rife::NeedsNext(t, s.halfWidth))
                 f.N = &src[A + 2];
+            oe::Cuts cuts;
+            if (cutGuard)
+                cuts = oe::FindCuts(f.P, *f.A, *f.B, f.N);
+            if (cuts.pa)
+                f.P = nullptr;
+            if (cuts.bn)
+                f.N = nullptr;
+            cutSides += (cuts.pa ? 1 : 0) + (cuts.bn ? 1 : 0);
             oe::rife::ShutterStats rs;
-            ok = oe::rife::RenderShutter(*rife, *eng, f, order, argb && !useFloat, t, s.halfWidth, nSamples, rifePixels,
-                                         s.showVectors, outPtr, outStep, &rs, &err);
+            if (cuts.ab)
+                ok = renderCut(A, t, &st, &err);
+            else
+                ok = oe::rife::RenderShutter(*rife, *eng, f, order, argb && !useFloat, t, s.halfWidth, nSamples,
+                                             rifePixels, s.showVectors, outPtr, outStep, &rs, &err);
             tFlow = rs.rifeMs;
             st.gpuMs = rs.gpuMs;
         }
@@ -300,11 +339,24 @@ int Run(int argc, char** argv)
             const long A = (long)std::floor(k * r + 1e-9);
             if (A + 1 >= (long)src.size())
                 break;
-            const oe::gpu::HostImage hp = A > 0 ? host(src[A - 1]) : oe::gpu::HostImage{};
-            const oe::gpu::HostImage hn = A + 2 < (long)src.size() ? host(src[A + 2]) : oe::gpu::HostImage{};
-            ok = eng->ProcessPairGpuFlow(A > 0 ? &hp : nullptr, host(src[A]), host(src[A + 1]),
-                                         A + 2 < (long)src.size() ? &hn : nullptr, k * r - (double)A, fs, outPtr,
-                                         outStep, s, &st, &err);
+            const double a = k * r - (double)A;
+            bool hasP = A > 0, hasN = A + 2 < (long)src.size();
+            oe::Cuts cuts;
+            if (cutGuard) // with the frames the effect has at this point: N only between source frames
+                cuts = oe::FindCuts(hasP ? &src[A - 1] : nullptr, src[A], src[A + 1],
+                                    hasN && a > 1e-3 ? &src[A + 2] : nullptr);
+            if (cuts.pa)
+                hasP = false;
+            if (cuts.bn)
+                hasN = false;
+            cutSides += (cuts.pa ? 1 : 0) + (cuts.bn ? 1 : 0);
+            const oe::gpu::HostImage hp = hasP ? host(src[A - 1]) : oe::gpu::HostImage{};
+            const oe::gpu::HostImage hn = hasN ? host(src[A + 2]) : oe::gpu::HostImage{};
+            if (cuts.ab)
+                ok = renderCut(A, a, &st, &err);
+            else
+                ok = eng->ProcessPairGpuFlow(hasP ? &hp : nullptr, host(src[A]), host(src[A + 1]),
+                                             hasN ? &hn : nullptr, a, fs, outPtr, outStep, s, &st, &err);
             tFlow = st.flowMs;
             st.gpuMs -= st.flowMs;
         }
@@ -368,6 +420,8 @@ int Run(int argc, char** argv)
         {
             disMs += tFlow;
             gpuMs += st.gpuMs;
+            wallMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            reused += st.framesReused;
             ++timed;
         }
         if (useFloat)
@@ -391,8 +445,12 @@ int Run(int argc, char** argv)
     if (useFloat)
         std::printf("float output: max value %.3f, %.2f%% of components above 1.0 (input gain %.1f)\n", outMax,
                     100.0 * above1 / std::max(1.0, comps), gain);
+    if (cutFrames || cutSides)
+        std::printf("shot changes: %d output frames from the nearer frame alone, %d neighbours left out of the motion\n",
+                    cutFrames, cutSides);
     if (timed)
-        std::printf("wrote %d frames; avg DIS motion %.1f ms, GPU blur %.2f ms per frame\n", k, disMs / timed,
-                    gpuMs / timed);
+        std::printf("wrote %d frames; avg DIS motion %.1f ms, GPU blur %.2f ms, whole call %.1f ms per frame; "
+                    "%.2f frames per call not uploaded\n",
+                    k, disMs / timed, gpuMs / timed, wallMs / timed, (double)reused / timed);
     return 0;
 }

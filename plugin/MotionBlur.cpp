@@ -589,6 +589,55 @@ void VectorColour(float vx, float vy, float norm, float rgb[3])
     rgb[2] = table[i][2];
 }
 
+double SampledDiff(const cv::Mat& a, const cv::Mat& b)
+{
+    if (a.empty() || b.empty() || a.size() != b.size() || a.type() != b.type())
+        return -1.0;
+    double acc = 0;
+    for (int j = 0; j < 64; ++j)
+        for (int i = 0; i < 64; ++i)
+        {
+            const int x = (int)((i + 0.5) * a.cols / 64), y = (int)((j + 0.5) * a.rows / 64);
+            if (a.depth() == CV_32F)
+            {
+                const float* p = a.ptr<float>(y) + 4 * x;
+                const float* q = b.ptr<float>(y) + 4 * x;
+                acc += 255.0 * (std::fabs(p[0] - q[0]) + std::fabs(p[1] - q[1]) + std::fabs(p[2] - q[2]));
+            }
+            else
+            {
+                const uchar* p = a.ptr<uchar>(y) + 4 * x;
+                const uchar* q = b.ptr<uchar>(y) + 4 * x;
+                acc += std::abs(p[0] - q[0]) + std::abs(p[1] - q[1]) + std::abs(p[2] - q[2]);
+            }
+        }
+    return acc / (64.0 * 64.0 * 3.0);
+}
+
+Cuts FindCuts(const cv::Mat* P, const cv::Mat& A, const cv::Mat& B, const cv::Mat* N)
+{
+    // A difference counts as a cut when it is at least kCutMin (of 255) and
+    // kCutRatio times the largest difference next to it. Consecutive source
+    // frames of real footage (22,000 frames of a Nov 2026 debug log, 50p):
+    // median 2.9, 90% under 4.2, a fast stretch 8-14 for seconds on end
+    // (so the size alone says little; standing out is what counts).
+    constexpr double kCutMin = 8.0, kCutRatio = 4.0;
+    Cuts c;
+    c.dab = SampledDiff(A, B);
+    if (P)
+        c.dpa = SampledDiff(*P, A);
+    if (N)
+        c.dbn = SampledDiff(B, *N);
+    auto standsOut = [&](double d, double n1, double n2) {
+        const double next = std::max(n1, n2);
+        return next >= 0 && d >= kCutMin && d >= kCutRatio * next;
+    };
+    c.ab = standsOut(c.dab, c.dpa, c.dbn);
+    c.pa = !c.ab && c.dab >= 0 && standsOut(c.dpa, c.dab, -1.0);
+    c.bn = !c.ab && c.dab >= 0 && standsOut(c.dbn, c.dab, -1.0);
+    return c;
+}
+
 double BlurHalfWidth(double srcFps, double outFps, double srcShutterDeg, double targetShutterDeg)
 {
     if (srcFps <= 0 || outFps <= 0)

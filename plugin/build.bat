@@ -51,12 +51,12 @@ link /nologo /OUT:"%OUT%\oe_update_test.exe" "%OBJ%\oe_update_test.obj" "%OBJ%\U
 link /nologo /OUT:"%OUT%\oe_gpu_offline.exe" "%OBJ%\oe_gpu_offline.obj" "%OBJ%\GpuMotionBlur.obj" "%OBJ%\MotionBlur.obj" ^
    "%OBJ%\RifeFlow.obj" "%OBJ%\RifeShutter.obj" %CVLIBS% %CUDALIBS% %NCNNLIBS% || exit /b 1
 
-rem RIFE model for Quality "Extra High", next to the plugin
+rem RIFE model for Quality High, next to the plugin
 if exist "%~dp0..\deps\rife\rife-v4.6\flownet.bin" (
     if not exist "%OUT%\rife-v4.6" mkdir "%OUT%\rife-v4.6"
     copy /y "%~dp0..\deps\rife\rife-v4.6\flownet.*" "%OUT%\rife-v4.6\" >nul || exit /b 1
 ) else (
-    echo WARNING: ..\deps\setup_rife.bat not run: Extra High will fall back to High
+    echo WARNING: ..\deps\setup_rife.bat not run: Quality High will render as Normal
 )
 
 echo [5/5] Link plugin

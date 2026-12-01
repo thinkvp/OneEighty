@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstddef>
+#include <cstring>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -524,6 +525,33 @@ inline void* BlockStart(void* data, size_t rowBytes, int h)
 {
     return const_cast<void*>(BlockStart((const void*)data, rowBytes, h));
 }
+
+// Fingerprint of a host frame: a 64 x 64 grid of its pixels. Tells a kept
+// frame (dis::DisFlow::Bind) from the same source frame with new content,
+// e.g. after an effect ahead of this one changed.
+inline unsigned long long SampleHash(const HostImage& img)
+{
+    constexpr int kGrid = 64;
+    const size_t bpp = img.isFloat ? 16 : 4;
+    unsigned long long h = 0x9E3779B97F4A7C15ull ^ ((unsigned long long)img.width << 32) ^
+                           (unsigned long long)img.height ^ (img.isFloat ? 1ull << 63 : 0) ^ (img.argb ? 1ull << 62 : 0);
+    for (int j = 0; j < kGrid; ++j)
+    {
+        const int y = (int)((j + 0.5) * img.height / kGrid);
+        // (bottom-up frames: the negative row bytes wrap to the row above, see BottomUp)
+        const unsigned char* row = (const unsigned char*)img.data + (size_t)y * img.rowBytes;
+        for (int i = 0; i < kGrid; ++i)
+        {
+            const int x = (int)((i + 0.5) * img.width / kGrid);
+            unsigned long long v[2] = {0, 0};
+            std::memcpy(v, row + (size_t)x * bpp, bpp);
+            h = (h ^ v[0]) * 0xFF51AFD7ED558CCDull;
+            h = (h ^ (h >> 29) ^ v[1]) * 0xC4CEB9FE1A85EC53ull;
+            h ^= h >> 32;
+        }
+    }
+    return h;
+}
 } // namespace oe::gpu
 
 #include "DisFlowCuda.cuh"
@@ -539,15 +567,36 @@ struct DevBuf
     void* ptr = nullptr;
     size_t pitch = 0;
     int w = 0, h = 0, elem = 0;
+    size_t cap = 0; // bytes allocated
+    int oversized = 0;
+    // The memory is kept when the new size fits: one session renders several
+    // sizes side by side (full frames, 1/2 and 1/4 playback, thumbnails), and
+    // a fresh set of buffers at every switch went through the host's
+    // allocator each time. Given back once the buffer has been much too big
+    // for a while (full-resolution float frames, then a long 1/4 playback).
     bool Ensure(int W, int Hh, int bytesPerPixel)
     {
-        if (ptr && w == W && h == Hh && elem == bytesPerPixel)
-            return true;
+        const size_t p = ((size_t)W * bytesPerPixel + 511) & ~(size_t)511; // rows 512-byte aligned, as cudaMallocPitch
+        const size_t need = p * Hh;
+        constexpr int kShrinkAfter = 64;
+        if (ptr && need <= cap)
+        {
+            oversized = need * 4 < cap ? oversized + 1 : 0;
+            if (oversized <= kShrinkAfter)
+            {
+                pitch = p;
+                w = W;
+                h = Hh;
+                elem = bytesPerPixel;
+                return true;
+            }
+        }
         Release();
-        pitch = ((size_t)W * bytesPerPixel + 511) & ~(size_t)511; // rows 512-byte aligned, as cudaMallocPitch
-        ptr = DevAlloc(pitch * Hh);
+        ptr = DevAlloc(need);
         if (!ptr)
             return false;
+        cap = need;
+        pitch = p;
         w = W;
         h = Hh;
         elem = bytesPerPixel;
@@ -558,6 +607,8 @@ struct DevBuf
         DevFree(ptr);
         ptr = nullptr;
         w = h = 0;
+        cap = 0;
+        oversized = 0;
     }
 };
 
@@ -774,20 +825,49 @@ public:
         Bind bind(*this);
         if (!bind.ok)
             return Fail(err, bind.Error());
-        // slots: 0 = A, 1 = B, 2 = before A, 3 = after B (two-sided motion only)
+        // slots: 0 = A, 1 = B, 2 = before A, 3 = after B (two-sided motion only).
+        // Only the frames the blur reads have to be on the GPU in full: A, and
+        // B between source frames. The others feed the motion alone, at the
+        // analysis size, and one that an earlier call already prepared (the
+        // frame after this output's B is a later output's A) is used from there
+        // instead of uploaded again: a UHD frame is 33 MB, 133 MB in float.
         const bool useB = a > 1e-3;
         const bool haveP = fs.twoSided && prev, haveN = fs.twoSided && next && useB;
-        bool ok = Upload(A, 0, err) && Upload(B, 1, err) && (!haveP || Upload(*prev, 2, err)) &&
-                  (!haveN || Upload(*next, 3, err)) && EnsureOut(A.width, A.height, err) &&
-                  SetupFlow(A.width, A.height, fs, err);
+        const int W = A.width, H = A.height;
+        const HostImage* img[4] = {&A, &B, haveP ? prev : nullptr, haveN ? next : nullptr};
+        const bool blurred[4] = {true, useB, false, false};
+        unsigned long long hash[4] = {};
+        bool kept[4] = {};
+        bool ok = EnsureOut(W, H, err) && SetupFlow(W, H, fs, err);
+        dis_.BeginCall();
+        int reused = 0;
+        for (int i = 0; i < 4 && ok; ++i)
+        {
+            if (!img[i])
+                continue;
+            hash[i] = img[i]->id ? SampleHash(*img[i]) : 0;
+            kept[i] = !blurred[i] && dis_.Bind(i, img[i]->id, hash[i], W, H);
+            reused += kept[i] ? 1 : 0;
+            ok = kept[i] || Upload(*img[i], i, err);
+        }
         if (ok)
         {
             cudaEventRecord(ev_[0], nullptr);
-            const int W = A.width, H = A.height;
-            ok = dis_.Prepare(0, (const char*)frame_[0].ptr, frame_[0].pitch, W, H, err) &&
-                 dis_.Prepare(1, (const char*)frame_[1].ptr, frame_[1].pitch, W, H, err) &&
-                 (!haveP || dis_.Prepare(2, (const char*)frame_[2].ptr, frame_[2].pitch, W, H, err)) &&
-                 (!haveN || dis_.Prepare(3, (const char*)frame_[3].ptr, frame_[3].pitch, W, H, err));
+            for (int i = 0; i < 4 && ok; ++i)
+                if (img[i] && !kept[i])
+                    ok = dis_.Prepare(i, (const char*)frame_[i].ptr, frame_[i].pitch, W, H, img[i]->id, hash[i], err);
+            // every motion estimate of this frame in one batch (four to six of them)
+            if (fs.twoSided)
+            {
+                dis_.WantTwoSided(0, 1, haveP ? 2 : -1);
+                if (useB)
+                    dis_.WantTwoSided(1, haveN ? 3 : -1, 0);
+            }
+            else
+            {
+                dis_.Want(0, 1);
+                dis_.Want(1, 0);
+            }
             if (ok && fs.twoSided)
                 // A's and B's motion forward in time, each from both its neighbours
                 ok = dis_.ComputeTwoSided(0, 1, haveP ? 2 : -1, fs.refineEdges, 1.0f, (char*)flowA_.ptr, flowA_.pitch,
@@ -802,6 +882,10 @@ public:
             ok = ok && BlurPair(a, s, err) && Finish(stats, err);
         }
         ok = ok && Download(out, outRowBytes, A.argb, A.isFloat, err);
+        if (!ok)
+            dis_.Forget();
+        if (stats)
+            stats->framesReused = reused;
         return ok;
     }
 
@@ -822,21 +906,45 @@ public:
         if (!bind.ok)
             return Fail(err, bind.Error());
         const auto w2 = WallClock::now();
-        // slots: 0 = cur, 1 = next, 2 = prev
-        bool ok = Upload(cur, 0, err) && (!next || Upload(*next, 1, err)) && (!prev || Upload(*prev, 2, err)) &&
-                  EnsureOut(cur.width, cur.height, err) && SetupFlow(cur.width, cur.height, fs, err);
+        // slots: 0 = cur, 1 = next, 2 = prev. The neighbours feed the motion
+        // alone: kept from an earlier call, they aren't uploaded (see ProcessPairGpuFlow).
+        const int W = cur.width, H = cur.height;
+        const HostImage* img[3] = {&cur, next, prev};
+        unsigned long long hash[3] = {};
+        bool kept[3] = {};
+        bool ok = EnsureOut(W, H, err) && SetupFlow(W, H, fs, err);
+        dis_.BeginCall();
+        int reused = 0;
+        for (int i = 0; i < 3 && ok; ++i)
+        {
+            if (!img[i])
+                continue;
+            hash[i] = img[i]->id ? SampleHash(*img[i]) : 0;
+            kept[i] = i > 0 && dis_.Bind(i, img[i]->id, hash[i], W, H);
+            reused += kept[i] ? 1 : 0;
+            ok = kept[i] || Upload(*img[i], i, err);
+        }
         if (ok)
             cudaStreamSynchronize(nullptr); // (uploads timed on their own)
         const auto w3 = WallClock::now();
         if (ok)
         {
             cudaEventRecord(ev_[0], nullptr);
-            ok = dis_.Prepare(0, (const char*)frame_[0].ptr, frame_[0].pitch, cur.width, cur.height, err) &&
-                 (!next || dis_.Prepare(1, (const char*)frame_[1].ptr, frame_[1].pitch, cur.width, cur.height, err)) &&
-                 (!prev || dis_.Prepare(2, (const char*)frame_[2].ptr, frame_[2].pitch, cur.width, cur.height, err));
+            for (int i = 0; i < 3 && ok; ++i)
+                if (img[i] && !kept[i])
+                    ok = dis_.Prepare(i, (const char*)frame_[i].ptr, frame_[i].pitch, W, H, img[i]->id, hash[i], err);
             // velocity: mean of (cur->next) and -(cur->prev), whichever exist
             // (two-sided: each side weighted by its forward/backward check)
             const float k = next && prev ? 0.5f : 1.0f;
+            if (fs.twoSided)
+                dis_.WantTwoSided(0, next ? 1 : -1, prev ? 2 : -1);
+            else
+            {
+                if (next)
+                    dis_.Want(0, 1);
+                if (prev)
+                    dis_.Want(0, 2);
+            }
             if (ok && !next && !prev)
                 cudaMemset2DAsync(flowA_.ptr, flowA_.pitch, 0, (size_t)flowA_.w * sizeof(float2), flowA_.h);
             else if (ok && fs.twoSided)
@@ -857,7 +965,10 @@ public:
             stats->acquireMs = ms(w1, w2);
             stats->uploadMs = ms(w2, w3);
             stats->downloadMs = ms(w4, WallClock::now());
+            stats->framesReused = reused;
         }
+        if (!ok)
+            dis_.Forget();
         return ok;
     }
 
@@ -871,12 +982,15 @@ public:
         if (!bind.ok)
             return Fail(err, bind.Error());
         bool ok = Upload(A, 0, err) && Upload(B, 1, err) && SetupFlow(A.width, A.height, fs, err);
+        dis_.BeginCall();
         if (ok)
         {
             cudaEventRecord(ev_[0], nullptr);
-            ok = dis_.Prepare(0, (const char*)frame_[0].ptr, frame_[0].pitch, A.width, A.height, err) &&
-                 dis_.Prepare(1, (const char*)frame_[1].ptr, frame_[1].pitch, A.width, A.height, err) &&
-                 dis_.Compute(0, 1, fs.refineEdges, 1.0f, false, (char*)flowA_.ptr, flowA_.pitch, err) &&
+            ok = dis_.Prepare(0, (const char*)frame_[0].ptr, frame_[0].pitch, A.width, A.height, 0, 0, err) &&
+                 dis_.Prepare(1, (const char*)frame_[1].ptr, frame_[1].pitch, A.width, A.height, 0, 0, err);
+            dis_.Want(0, 1);
+            dis_.Want(1, 0);
+            ok = ok && dis_.Compute(0, 1, fs.refineEdges, 1.0f, false, (char*)flowA_.ptr, flowA_.pitch, err) &&
                  dis_.Compute(1, 0, fs.refineEdges, 1.0f, false, (char*)flowB_.ptr, flowB_.pitch, err);
             cudaEventRecord(ev_[2], nullptr);
             ok = ok && Finish(stats, err);
@@ -909,8 +1023,9 @@ private:
     // Two-frame blur of frame_[0] / frame_[1] with flowA_ / flowB_ into out_.
     bool BlurPair(double a, const Settings& s, std::string* err)
     {
+        // (on a source frame the kernel reads A alone: B needn't be on the GPU, see ProcessPairGpuFlow)
         MipSet ma = {}, mb = {};
-        if (!BuildMips(frame_[0], mipA_, s, &ma, err) || !BuildMips(frame_[1], mipB_, s, &mb, err))
+        if (!BuildMips(frame_[0], mipA_, s, &ma, err) || (a > 1e-3 && !BuildMips(frame_[1], mipB_, s, &mb, err)))
             return false;
         TileField ta = {}, tb = {};
         if (s.layered && !s.showVectors &&

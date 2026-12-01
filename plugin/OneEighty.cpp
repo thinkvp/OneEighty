@@ -463,31 +463,27 @@ cv::Mat Conform(const cv::Mat& src, const oe::ChannelOrder& from, const oe::Chan
     return dst;
 }
 
-// Mean |a-b| per channel (0..255) on a 64x64 sample grid; -1 if not comparable.
-double SampledDiff(const cv::Mat& a, const cv::Mat& b)
+// Names a source frame of an effect instance for the GPU engine
+// (oe::gpu::HostImage::id): the same frame gets the same number in every
+// render, so the engine can reuse a frame it has already prepared for the
+// motion instead of taking it again. `kind` keeps the full path's frames and
+// the playback path's apart (they are numbered differently). 0 = no id.
+unsigned long long FrameId(A_long instance, long long frame, long long rateMilli, unsigned kind)
 {
-    if (a.empty() || b.empty() || a.size() != b.size())
-        return -1.0;
-    double acc = 0;
-    for (int j = 0; j < 64; ++j)
-        for (int i = 0; i < 64; ++i)
-        {
-            const int x = (int)((i + 0.5) * a.cols / 64), y = (int)((j + 0.5) * a.rows / 64);
-            if (a.depth() == CV_32F)
-            {
-                const float* p = a.ptr<float>(y) + 4 * x;
-                const float* q = b.ptr<float>(y) + 4 * x;
-                acc += 255.0 * (std::fabs(p[0] - q[0]) + std::fabs(p[1] - q[1]) + std::fabs(p[2] - q[2]));
-            }
-            else
-            {
-                const uchar* p = a.ptr<uchar>(y) + 4 * x;
-                const uchar* q = b.ptr<uchar>(y) + 4 * x;
-                acc += std::abs(p[0] - q[0]) + std::abs(p[1] - q[1]) + std::abs(p[2] - q[2]);
-            }
-        }
-    return acc / (64.0 * 64.0 * 3.0);
+    if (instance < 0)
+        return 0;
+    unsigned long long h = 0x9E3779B97F4A7C15ull * ((unsigned long long)(unsigned)instance + 1);
+    for (const unsigned long long v : {(unsigned long long)frame, (unsigned long long)rateMilli, (unsigned long long)kind})
+    {
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33;
+    }
+    return h | 1;
 }
+constexpr unsigned kIdFetched = 1, kIdPlayback = 2;
+
+using oe::SampledDiff; // mean |a-b| per channel (0..255) on a 64x64 sample grid; -1 if not comparable
 
 // Exact frame timing works out which source frames to fetch from the effect's
 // time. On some speed-changed clip instances (measured: a 30p file at 200%)
@@ -549,25 +545,106 @@ struct PreviewFrame
     std::chrono::steady_clock::time_point kept;
     std::shared_ptr<const cv::Mat> m;
 };
-std::mutex gPreviewMutex;
-std::condition_variable gPreviewCv;
-std::map<A_long, std::vector<PreviewFrame>> gPreview; // per effect instance, oldest first
 constexpr auto kPreviewKeep = std::chrono::milliseconds(1500);
 constexpr double kPreviewBudget = 1.5e9;     // bytes of kept frames per instance (UHD float: 11 frames)
 constexpr long long kPreviewMaxGap = 4;      // source frames
 constexpr auto kPreviewWait = std::chrono::milliseconds(80); // for a neighbour rendered alongside
+constexpr size_t kPreviewSpares = 12;        // released frame buffers held for reuse (see KeptCopy)
+constexpr auto kPreviewSpareKeep = std::chrono::milliseconds(3000);
+
+// The kept frames and their spare buffers. Never destroyed (the clean-up
+// thread and the frames' deleters may still run while the process exits).
+// Lock order: mu, then poolMu.
+struct PreviewStore
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    std::map<A_long, std::vector<PreviewFrame>> frames; // per effect instance, oldest first
+    std::mutex poolMu;
+    struct Spare
+    {
+        cv::Mat m;
+        std::chrono::steady_clock::time_point at;
+    };
+    std::vector<Spare> spare; // buffers of released frames
+    // the clean-up thread (PreviewJanitor); these under poolMu
+    std::thread janitorThread;
+    bool janitor = false; // it is running
+    bool stop = false;    // asked to end now (the effect is being unloaded)
+    std::condition_variable stopCv;
+};
+PreviewStore& Preview()
+{
+    static PreviewStore* s = new PreviewStore;
+    return *s;
+}
 
 bool SamePreviewFormat(const PreviewFrame& a, const PreviewFrame& b)
 {
     return a.fourcc == b.fourcc && a.width == b.width && a.height == b.height && a.rateMilli == b.rateMilli;
 }
 
+// Frees what playback leaves behind: kept frames past kPreviewKeep (up to 24
+// UHD frames, ~800 MB, otherwise held until the next playback) and spare
+// buffers nobody reused. Started with the first kept frame, ends when both
+// are gone.
+void PreviewJanitor()
+{
+    PreviewStore& ps = Preview();
+    for (;;)
+    {
+        {
+            std::unique_lock<std::mutex> lk(ps.poolMu);
+            ps.stopCv.wait_for(lk, std::chrono::milliseconds(500), [&] { return ps.stop; });
+            if (ps.stop)
+            {
+                ps.janitor = false;
+                return;
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<PreviewFrame> expired; // released after the lock
+        {
+            std::lock_guard<std::mutex> lock(ps.mu);
+            for (auto it = ps.frames.begin(); it != ps.frames.end();)
+            {
+                auto& v = it->second;
+                for (PreviewFrame& o : v)
+                    if (now - o.kept > kPreviewKeep)
+                        expired.push_back(std::move(o));
+                v.erase(std::remove_if(v.begin(), v.end(), [](const PreviewFrame& o) { return !o.m; }), v.end());
+                it = v.empty() ? ps.frames.erase(it) : std::next(it);
+            }
+        }
+        expired.clear();
+        std::vector<cv::Mat> idle; // freed after the locks
+        {
+            std::lock_guard<std::mutex> lock(ps.mu);
+            std::lock_guard<std::mutex> poolLock(ps.poolMu);
+            for (auto it = ps.spare.begin(); it != ps.spare.end();)
+                if (now - it->at > kPreviewSpareKeep)
+                {
+                    idle.push_back(std::move(it->m));
+                    it = ps.spare.erase(it);
+                }
+                else
+                    ++it;
+            if (ps.frames.empty() && ps.spare.empty())
+            {
+                ps.janitor = false;
+                return;
+            }
+        }
+    }
+}
+
 void KeepPreviewFrame(A_long instance, PreviewFrame f)
 {
     const double bytes = (double)f.m->total() * (double)f.m->elemSize();
     const size_t maxFrames = (size_t)std::clamp(kPreviewBudget / std::max(bytes, 1.0), 4.0, 24.0);
-    std::lock_guard<std::mutex> lock(gPreviewMutex);
-    for (auto it = gPreview.begin(); it != gPreview.end();)
+    PreviewStore& ps = Preview();
+    std::lock_guard<std::mutex> lock(ps.mu);
+    for (auto it = ps.frames.begin(); it != ps.frames.end();)
     {
         auto& v = it->second;
         v.erase(std::remove_if(v.begin(), v.end(),
@@ -576,13 +653,53 @@ void KeepPreviewFrame(A_long instance, PreviewFrame f)
                                           (it->first == instance && o.time == f.time && SamePreviewFormat(o, f));
                                }),
                 v.end());
-        it = v.empty() ? gPreview.erase(it) : std::next(it);
+        it = v.empty() ? ps.frames.erase(it) : std::next(it);
     }
-    auto& v = gPreview[instance];
+    auto& v = ps.frames[instance];
     v.push_back(std::move(f));
     while (v.size() > maxFrames)
         v.erase(v.begin());
-    gPreviewCv.notify_all();
+    ps.cv.notify_all();
+    std::lock_guard<std::mutex> poolLock(ps.poolMu);
+    if (!ps.janitor && !ps.stop)
+    {
+        try
+        {
+            if (ps.janitorThread.joinable())
+                ps.janitorThread.join(); // an earlier one that has ended
+            ps.janitorThread = std::thread(PreviewJanitor);
+            ps.janitor = true;
+        }
+        catch (const std::exception&)
+        {
+            // no thread: the frames then stay until the next playback
+        }
+    }
+}
+
+// The effect is being unloaded: no thread of ours may outlive its code.
+void StopPreviewJanitor()
+{
+    PreviewStore& ps = Preview();
+    std::thread t;
+    std::map<A_long, std::vector<PreviewFrame>> frames; // released after the locks
+    {
+        std::lock_guard<std::mutex> lock(ps.mu);
+        std::lock_guard<std::mutex> poolLock(ps.poolMu);
+        ps.stop = true;
+        t = std::move(ps.janitorThread);
+        frames.swap(ps.frames);
+    }
+    ps.stopCv.notify_all();
+    if (t.joinable())
+        t.join();
+    frames.clear();
+    std::vector<PreviewStore::Spare> spare;
+    {
+        std::lock_guard<std::mutex> poolLock(ps.poolMu);
+        spare.swap(ps.spare);
+        ps.stop = false; // (loaded again later: start afresh)
+    }
 }
 
 // The nearest kept frames of the instance before and after f's source frame
@@ -594,14 +711,15 @@ struct PreviewNeighbours
 };
 PreviewNeighbours FindPreviewNeighbours(A_long instance, const PreviewFrame& f, std::chrono::milliseconds wait)
 {
-    std::unique_lock<std::mutex> lk(gPreviewMutex);
+    PreviewStore& ps = Preview();
+    std::unique_lock<std::mutex> lk(ps.mu);
     const auto deadline = std::chrono::steady_clock::now() + wait;
     for (;;)
     {
         PreviewNeighbours nb;
         const auto now = std::chrono::steady_clock::now();
-        auto it = gPreview.find(instance);
-        if (it != gPreview.end())
+        auto it = ps.frames.find(instance);
+        if (it != ps.frames.end())
             for (const PreviewFrame& o : it->second)
             {
                 if (!SamePreviewFormat(o, f) || now - o.kept > kPreviewKeep)
@@ -620,20 +738,51 @@ PreviewNeighbours FindPreviewNeighbours(A_long instance, const PreviewFrame& f, 
             }
         if (nb.prev || nb.next)
             return nb;
-        if (gPreviewCv.wait_until(lk, deadline) == std::cv_status::timeout)
+        if (ps.cv.wait_until(lk, deadline) == std::cv_status::timeout)
             return nb;
     }
 }
 
-// A deep, top-down copy (rows one by one: Premiere's frames may run bottom-up,
-// negative row bytes held as a wrapped size_t step).
-cv::Mat CopyRows(const cv::Mat& src)
+// A deep, top-down copy of a frame to keep (rows one by one: Premiere's frames
+// may run bottom-up, negative row bytes held as a wrapped size_t step), in a
+// buffer a released frame left behind when there is one: a fresh 33 MB
+// allocation per playback frame, on a dozen render threads at once, cost more
+// than the copy itself (its pages are faulted in one by one; 25-75 ms for
+// "copy + lookup" in a Nov 2026 log at UHD). The buffer goes back to the
+// spares when the last holder lets go.
+std::shared_ptr<const cv::Mat> KeptCopy(const cv::Mat& src)
 {
-    cv::Mat dst(src.rows, src.cols, src.type());
+    PreviewStore& ps = Preview();
+    cv::Mat dst;
+    {
+        std::lock_guard<std::mutex> lock(ps.poolMu);
+        for (size_t i = ps.spare.size(); i-- > 0;)
+        {
+            const cv::Mat& m = ps.spare[i].m;
+            if (m.rows == src.rows && m.cols == src.cols && m.type() == src.type())
+            {
+                dst = m;
+                ps.spare.erase(ps.spare.begin() + i);
+                break;
+            }
+        }
+    }
+    if (dst.empty())
+        dst.create(src.rows, src.cols, src.type());
     const size_t rowLen = (size_t)src.cols * src.elemSize();
     for (int y = 0; y < src.rows; ++y)
         std::memcpy(dst.ptr(y), src.ptr(y), rowLen);
-    return dst;
+    // (if the shared_ptr can't be made, its constructor runs the deleter)
+    return std::shared_ptr<const cv::Mat>(new cv::Mat(dst), [](const cv::Mat* m) {
+        PreviewStore& store = Preview();
+        {
+            std::lock_guard<std::mutex> lock(store.poolMu);
+            // (only while the clean-up thread runs: it is what frees unused spares)
+            if (store.janitor && store.spare.size() < kPreviewSpares)
+                store.spare.push_back({*m, std::chrono::steady_clock::now()});
+        }
+        delete m;
+    });
 }
 
 PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], PF_LayerDef* output)
@@ -720,9 +869,11 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
                         cur.rows, std::llround(clipRate * 1000.0), Clock::now(), nullptr};
         const char* fail = nullptr;
         PreviewNeighbours nb;
+        double copyMs = 0;
         try
         {
-            pf.m = std::make_shared<const cv::Mat>(CopyRows(cur));
+            pf.m = KeptCopy(cur);
+            copyMs = std::chrono::duration<double, std::milli>(Clock::now() - tStart).count();
             KeepPreviewFrame(si.instanceId, pf);
             nb = FindPreviewNeighbours(si.instanceId, pf, kPreviewWait);
             // one side only, the nearer (the previous frame on a tie): two-sided
@@ -779,12 +930,15 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
             fs.preset = cv::DISOpticalFlow::PRESET_MEDIUM;
             fs.twoSided = both;
             const bool a8 = pArgb && !outFloat;
-            auto hostOf = [&](const cv::Mat& m) {
-                return oe::gpu::HostImage{m.data, m.step, m.cols, m.rows, a8, outFloat};
+            // (ids: the neighbour was this instance's frame a moment ago, so the
+            // engine usually still has it prepared and it isn't uploaded again)
+            auto hostOf = [&](const cv::Mat& m, long long frame) {
+                return oe::gpu::HostImage{m.data, m.step, m.cols, m.rows, a8, outFloat,
+                                          FrameId(si.instanceId, frame, pf.rateMilli, kIdPlayback)};
             };
-            const oe::gpu::HostImage hc = hostOf(cur);
-            const oe::gpu::HostImage hp = nb.prev ? hostOf(*nb.prev) : oe::gpu::HostImage{};
-            const oe::gpu::HostImage hn = nb.next ? hostOf(*nb.next) : oe::gpu::HostImage{};
+            const oe::gpu::HostImage hc = hostOf(cur, pf.frame);
+            const oe::gpu::HostImage hp = nb.prev ? hostOf(*nb.prev, pf.frame - nb.prevGap) : oe::gpu::HostImage{};
+            const oe::gpu::HostImage hn = nb.next ? hostOf(*nb.next, pf.frame + nb.nextGap) : oe::gpu::HostImage{};
             cv::Mat out = Wrap(output, outFloat);
             oe::gpu::Stats gst;
             std::string perr;
@@ -795,13 +949,14 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
             {
                 const auto tEnd = Clock::now();
                 Log("[preview] render t=%d/%u %dx%d downsample %d/%d quality %d | neighbours prev %lld next %lld source "
-                    "frames, timing %+.2f (copy + lookup %.1fms) | compute=%.1fms (wait %.1f, device %.1f, upload %.1f, "
-                    "gpu %.1f of which motion %.1f, download %.1f) total=%.1fms%s%s",
+                    "frames, timing %+.2f (copy %.1fms, lookup %.1fms) | compute=%.1fms (wait %.1f, device %.1f, upload %.1f, "
+                    "gpu %.1f of which motion %.1f, download %.1f, %d kept) total=%.1fms%s%s",
                     in_data->current_time, in_data->time_scale, output->width, output->height,
                     (int)in_data->downsample_x.num, (int)in_data->downsample_x.den, (int)in_data->quality,
-                    nb.prev ? nb.prevGap : 0LL, nb.next ? nb.nextGap : 0LL, gs.centerOffset * gap, findMs,
+                    nb.prev ? nb.prevGap : 0LL, nb.next ? nb.nextGap : 0LL, gs.centerOffset * gap, copyMs,
+                    findMs - copyMs,
                     std::chrono::duration<double, std::milli>(tEnd - tC).count(), gst.lockMs, gst.acquireMs,
-                    gst.uploadMs, gst.gpuMs, gst.flowMs, gst.downloadMs,
+                    gst.uploadMs, gst.gpuMs, gst.flowMs, gst.downloadMs, gst.framesReused,
                     std::chrono::duration<double, std::milli>(tEnd - tStart).count(), ok ? "" : " FAILED: ",
                     perr.c_str());
             }
@@ -820,6 +975,7 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
         bool ok = false;
         unsigned fc = 0;
         cv::Mat m;
+        unsigned long long id = 0; // for the GPU engine (see FrameId)
     };
     Fetched pool[6]; // A, B, an anchor probe, and the frames before A / after B (High; Normal on the GPU)
     int nPool = 0;
@@ -831,10 +987,27 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
         const PF_Err e = PF_CHECKOUT_PARAM(in_data, OE_INPUT, (A_long)t, (A_long)dt, (A_u_long)S, &f->def);
         fetchMs += std::chrono::duration<double, std::milli>(Clock::now() - tf).count();
         f->ok = !e && Valid(&f->def.u.ld) && SameSize(&f->def.u.ld, curW);
+        // exact timing asks a quarter frame into the source frame it wants, so
+        // the time names the frame (the other plan asks on frame boundaries)
+        if (pairPlan)
+            f->id = FrameId(si.instanceId, (long long)std::floor((double)t * clipRate / (double)S),
+                            std::llround(clipRate * 1000.0), kIdFetched);
         if (f->ok)
         {
-            const oe::ChannelOrder o = PixelOrder(in_data, &f->def.u.ld, &f->fc);
-            f->m = Conform(Wrap(&f->def.u.ld, IsFloatFormat(f->fc)), o, order, outFloat);
+            // never throws: every checkout is checked in at the end of Render,
+            // which an exception from here (a conversion running out of
+            // memory) would skip. The frame then counts as missing.
+            try
+            {
+                const oe::ChannelOrder o = PixelOrder(in_data, &f->def.u.ld, &f->fc);
+                f->m = Conform(Wrap(&f->def.u.ld, IsFloatFormat(f->fc)), o, order, outFloat);
+            }
+            catch (const std::exception& ex)
+            {
+                Log("error converting a fetched frame: %s", ex.what());
+                f->m = cv::Mat();
+                f->ok = false;
+            }
         }
         return f;
     };
@@ -914,8 +1087,10 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
         why = "GPU engine unavailable";
 
     const auto tCompute0 = Clock::now();
+    const double fetchFirstMs = fetchMs; // A, B and the anchor probe; the frames before A / after B come later
     double disMs = 0;     // CPU motion estimation time (hybrid path)
     double gpuFlowMs = 0; // GPU motion estimation time (gpu path)
+    int gpuKept = 0;      // frames the GPU engine still had prepared (not uploaded)
     const char* path = eng ? "hybrid" : "cpu";
     std::string gerr;
     bool done = false;
@@ -936,6 +1111,10 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
             fNextB = fetch(at(2.0 - phase + 0.25 + offs.k));
         return fNextB->ok ? &fNextB->m : nullptr;
     };
+    // Shot changes inside the clip (see oe::FindCuts): when A and B belong to
+    // different shots the nearer one is rendered alone, with the motion of
+    // its own shot; a frame before A / after B from another shot is left out.
+    oe::Cuts cuts;
     try
     {
         if (q == OE_QUALITY_HIGH && eng && have2)
@@ -953,6 +1132,11 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
                         sf.P = prevA();
                     if (oe::rife::NeedsNext(t, hw))
                         sf.N = nextB();
+                    cuts = oe::FindCuts(sf.P, m1, m2, sf.N);
+                    if (cuts.pa)
+                        sf.P = nullptr; // hold A rather than reach into the shot before
+                    if (cuts.bn)
+                        sf.N = nullptr;
                 }
                 else // Premiere's frame with its neighbours
                 {
@@ -965,9 +1149,12 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
                 rifeSamples = std::clamp((int)std::lround(params[OE_RIFE_SAMPLES]->u.fs_d.value),
                                          OE_RIFE_SAMPLES_MIN, OE_RIFE_SAMPLES_MAX);
                 rifePixels = oe::RifeMaxPixels(params[OE_RIFE_SIZE]->u.pd.value);
-                done = oe::rife::RenderShutter(*rife, *eng, sf, order, argb && !outFloat, t, hw, rifeSamples, rifePixels,
-                                               vectors, out.data, out.step, &rstats, &gerr);
-                path = done ? "rife" : "hybrid (rife failed)";
+                if (!cuts.ab) // (two shots: nothing to interpolate between; rendered as Normal below)
+                {
+                    done = oe::rife::RenderShutter(*rife, *eng, sf, order, argb && !outFloat, t, hw, rifeSamples,
+                                                   rifePixels, vectors, out.data, out.step, &rstats, &gerr);
+                    path = done ? "rife" : "hybrid (rife failed)";
+                }
             }
             else
                 path = "hybrid (no RIFE)";
@@ -979,8 +1166,8 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
             gs.showVectors = vectors;
             const bool a8 = argb && !outFloat;
             const oe::gpu::HostImage hc{cur.data, cur.step, cur.cols, cur.rows, a8, outFloat};
-            const oe::gpu::HostImage h1{m1.data, m1.step, m1.cols, m1.rows, a8, outFloat};
-            const oe::gpu::HostImage h2{m2.data, m2.step, m2.cols, m2.rows, a8, outFloat};
+            const oe::gpu::HostImage h1{m1.data, m1.step, m1.cols, m1.rows, a8, outFloat, fA->id};
+            const oe::gpu::HostImage h2{m2.data, m2.step, m2.cols, m2.rows, a8, outFloat, fB->id};
             oe::gpu::Stats gst;
             // Motion on the GPU first (same DIS + edge clean-up, ~8x faster than the CPU
             // offline and free of CPU contention in Premiere); CPU DIS if it fails.
@@ -997,12 +1184,34 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
             {
                 const cv::Mat* mp = prevA();
                 const cv::Mat* mn = phase > 1e-3 ? nextB() : nullptr; // B is only blurred between frames
-                const oe::gpu::HostImage hp = mp ? oe::gpu::HostImage{mp->data, mp->step, mp->cols, mp->rows, a8, outFloat}
-                                                 : oe::gpu::HostImage{};
-                const oe::gpu::HostImage hn = mn ? oe::gpu::HostImage{mn->data, mn->step, mn->cols, mn->rows, a8, outFloat}
-                                                 : oe::gpu::HostImage{};
-                done = eng->ProcessPairGpuFlow(mp ? &hp : nullptr, h1, h2, mn ? &hn : nullptr, phase, fs, out.data,
-                                               out.step, gs, &gst, &ferr);
+                cuts = oe::FindCuts(mp, m1, m2, mn);
+                if (cuts.pa)
+                    mp = nullptr;
+                if (cuts.bn)
+                    mn = nullptr;
+                const oe::gpu::HostImage hp =
+                    mp ? oe::gpu::HostImage{mp->data, mp->step, mp->cols, mp->rows, a8, outFloat, fPrevA->id}
+                       : oe::gpu::HostImage{};
+                const oe::gpu::HostImage hn =
+                    mn ? oe::gpu::HostImage{mn->data, mn->step, mn->cols, mn->rows, a8, outFloat, fNextB->id}
+                       : oe::gpu::HostImage{};
+                if (cuts.ab)
+                {
+                    const bool useA = phase < 0.5;
+                    oe::gpu::FlowSettings fs1 = fs;
+                    fs1.twoSided = false;
+                    if (useA ? mp != nullptr : mn != nullptr)
+                        done = eng->ProcessGpuFlow(useA ? &hp : nullptr, useA ? h1 : h2, useA ? nullptr : &hn, fs1,
+                                                   out.data, out.step, gs, &gst, &ferr);
+                    else // no frame of its own shot next to it: as it is
+                    {
+                        (useA ? m1 : m2).copyTo(out);
+                        done = true;
+                    }
+                }
+                else
+                    done = eng->ProcessPairGpuFlow(mp ? &hp : nullptr, h1, h2, mn ? &hn : nullptr, phase, fs, out.data,
+                                                   out.step, gs, &gst, &ferr);
             }
             else if (have1 || have2)
                 done = eng->ProcessGpuFlow(have1 ? &h1 : nullptr, hc, have2 ? &h2 : nullptr, fs, out.data, out.step, gs,
@@ -1011,13 +1220,18 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
             if (done)
             {
                 gpuFlowMs = gst.flowMs;
+                gpuKept = gst.framesReused;
                 // "gpu" = motion and blur on the GPU (keeps a note of why RIFE wasn't used)
                 path = std::strcmp(path, "hybrid (no RIFE)") == 0     ? "gpu (no RIFE)"
                        : std::strcmp(path, "hybrid (rife failed)") == 0 ? "gpu (rife failed)"
                                                                         : "gpu";
             }
             const auto tFlow0 = Clock::now();
-            if (!done && pair)
+            if (!done && pair && cuts.ab)
+            {
+                // two shots: the CPU path below renders the nearer frame alone
+            }
+            else if (!done && pair)
             {
                 cv::Mat fa, fbBack;
                 oe::EstimateFlowPair(m1, m2, order, kFlowWidth, fa, fbBack, disPreset); // A->B and B->A
@@ -1072,11 +1286,28 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
             bs.twoSided = true;
             bs.layered = true;
             const cv::Mat* mp = pair ? prevA() : nullptr;
+            const cv::Mat* mnCpu = pair && phase > 1e-3 ? nextB() : nullptr;
             const cv::Mat noFrame;
-            if (pair && !vectors && phase > 1e-3)
+            if (pair)
+            {
+                cuts = oe::FindCuts(mp, m1, m2, mnCpu);
+                if (cuts.pa)
+                    mp = nullptr;
+                if (cuts.bn)
+                    mnCpu = nullptr;
+            }
+            if (pair && cuts.ab)
+            {
+                // two shots: the nearer frame alone, with the motion of its own shot
+                if (phase < 0.5)
+                    oe::FlowMotionBlur(mp ? *mp : noFrame, m1, noFrame, out, order, bs);
+                else
+                    oe::FlowMotionBlur(noFrame, m2, mnCpu ? *mnCpu : noFrame, out, order, bs);
+            }
+            else if (pair && !vectors && phase > 1e-3)
             {
                 // two-frame interpolation on the CPU: A at +a, B at -(1-a), blended
-                const cv::Mat* mn = nextB();
+                const cv::Mat* mn = mnCpu;
                 cv::Mat outA(cur.size(), cur.type()), outB(cur.size(), cur.type());
                 bs.centerOffset = phase;
                 oe::FlowMotionBlur(mp ? *mp : noFrame, m1, m2, outA, order, bs);
@@ -1100,14 +1331,20 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
         Log("error: %s", e.what());
         cur.copyTo(out);
     }
-    const double computeMs = std::chrono::duration<double, std::milli>(Clock::now() - tCompute0).count();
+    // (the frames before A / after B are fetched inside this stretch: their time counts as fetch)
+    const double computeMs =
+        std::chrono::duration<double, std::milli>(Clock::now() - tCompute0).count() - (fetchMs - fetchFirstMs);
 
     // Diagnostics (debug log only): how the fetched frames compare with
     // Premiere's own frame at this time (expect cur == A for a pair plan).
     char diag[160] = "";
     if (log && have1 && have2)
-        snprintf(diag, sizeof(diag), " | offset %+d%s | diff cur-A=%.2f cur-B=%.2f A-B=%.2f", offs.k, anchor,
-                 SampledDiff(cur, m1), SampledDiff(cur, m2), SampledDiff(m1, m2));
+        snprintf(diag, sizeof(diag), " | offset %+d%s | diff cur-A=%.2f cur-B=%.2f A-B=%.2f%s", offs.k, anchor,
+                 SampledDiff(cur, m1), SampledDiff(cur, m2), SampledDiff(m1, m2),
+                 cuts.ab   ? " | cut between A and B: nearer frame alone"
+                 : cuts.pa ? " | cut before A"
+                 : cuts.bn ? " | cut after B"
+                           : "");
 
     for (int i = 0; i < nPool; ++i)
         ERR2(PF_CHECKIN_PARAM(in_data, &pool[i].def));
@@ -1122,13 +1359,13 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
                      rstats.samples, rifeSamples, rstats.pairs, rifePixels / 1e6, rstats.rifeMs, rstats.gpuMs);
         Log("[%s] render%s%s%s forceCpu=%d t=%d/%u view=%d %dx%d ds=%d/%d quality=%d %s | srcFps=%.3f (%s) speed=%.2f timeline=%.3f "
             "(src frames/out %.2f; host orig=%.3f media=%.3f) | "
-            "timing=%s p=%.3f a=%.3f d1:%s d2:%s | halfWidth=%.3f q=%d | fetch=%.1fms (d1 %.1fms, d2 %.1fms) compute=%.1fms "
-            "(cpu motion %.1fms, gpu motion %.1fms) total=%.1fms%s%s%s%s",
+            "timing=%s p=%.3f a=%.3f d1:%s d2:%s | halfWidth=%.3f q=%d | fetch=%.1fms (d1 %.1fms, d2 %.1fms, %d frames) compute=%.1fms "
+            "(cpu motion %.1fms, gpu motion %.1fms, %d kept) total=%.1fms%s%s%s%s",
             path, *why ? " (" : "", why, *why ? ")" : "", forceCpu ? 1 : 0, in_data->current_time, in_data->time_scale, view,
             output->width, output->height, (int)in_data->downsample_x.num, (int)in_data->downsample_x.den, (int)in_data->quality, fmts, si.fps, si.source, si.speed, timelineFps, srcRate / timelineFps,
             si.origFps, si.mediaFps, pair ? "exact-pair" : "nearest", p, pair ? phase : 0.0,
-            have1 ? "ok" : "MISSING", have2 ? "ok" : "MISSING", hw, q, fetchMs, fetch1Ms, fetch2Ms,
-            computeMs, disMs, gpuFlowMs, totalMs, extraInfo, diag, gerr.empty() ? "" : " gpu error: ", gerr.c_str());
+            have1 ? "ok" : "MISSING", have2 ? "ok" : "MISSING", hw, q, fetchMs, fetch1Ms, fetch2Ms, nPool,
+            computeMs, disMs, gpuFlowMs, gpuKept, totalMs, extraInfo, diag, gerr.empty() ? "" : " gpu error: ", gerr.c_str());
     }
     return err ? err : err2;
 }
@@ -1231,7 +1468,7 @@ extern "C" DllExport PF_Err PluginDataEntryFunction2(PF_PluginDataPtr inPtr, PF_
 {
     PF_Err result = PF_Err_INVALID_CALLBACK; // the macro below assigns to `result`
     result = PF_REGISTER_EFFECT_EXT2(inPtr, inPluginDataCallBackPtr, OE_NAME, OE_MATCH_NAME, OE_CATEGORY,
-                                     AE_RESERVED_INFO, "EffectMain", "https://example.invalid/oneeighty");
+                                     AE_RESERVED_INFO, "EffectMain", "https://github.com/thinkvp/OneEighty");
     return result;
 }
 
@@ -1245,6 +1482,7 @@ PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutData* out_data, PF_Param
         {
         case PF_Cmd_ABOUT: err = About(in_data, out_data, params, output); break;
         case PF_Cmd_GLOBAL_SETUP: err = GlobalSetup(in_data, out_data, params, output); break;
+        case PF_Cmd_GLOBAL_SETDOWN: StopPreviewJanitor(); break;
         case PF_Cmd_PARAMS_SETUP: err = ParamsSetup(in_data, out_data, params, output); break;
         case PF_Cmd_RENDER: err = Render(in_data, out_data, params, output); break;
         case PF_Cmd_UPDATE_PARAMS_UI: err = UpdateParamsUI(in_data, out_data, params); break;

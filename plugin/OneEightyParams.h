@@ -61,8 +61,8 @@ enum
 // Rendering: Premiere's GPU filter API only delivers whole timeline frames
 // (requests are floored to the timeline grid), so it can't see the in-between
 // source frames. The effect therefore fetches frames through the AE API
-// (sub-frame layer checkout works), estimates motion on the CPU and blurs on
-// the GPU when an NVIDIA GPU is available ("hybrid"), otherwise on the CPU.
+// (sub-frame layer checkout works) and hands them to its own GPU engine
+// (CUDA, Metal) for motion and blur; without one everything runs on the CPU.
 // "Force CPU" is for troubleshooting.
 
 // Popup entries are 1-based
