@@ -396,7 +396,7 @@ __global__ void KBlurPair(MipSet ma, MipSet mb, FlowField fa, FlowField fb, Tile
 // mask and add weight * result to acc (first sample: overwrite).
 __global__ void KRifeAccum(const char* f0, size_t p0, const char* f1, size_t p1, int W, int H, const float4* flow,
                            size_t flowP, const float* mask, size_t maskP, int aw, int ah, float weight, char* acc,
-                           size_t accP, int first, int vectors)
+                           size_t accP, int first, int vectors, float s0, float s1, float odds)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= W || y >= H)
@@ -411,11 +411,18 @@ __global__ void KRifeAccum(const char* f0, size_t p0, const char* f1, size_t p1,
     auto F = [&](int a, int b) { return reinterpret_cast<const float4*>(reinterpret_cast<const char*>(flow) + b * flowP)[a]; };
     auto M = [&](int a, int b) { return reinterpret_cast<const float*>(reinterpret_cast<const char*>(mask) + b * maskP)[a]; };
     const float4 q00 = F(ix, iy), q10 = F(ix1, iy), q01 = F(ix, iy1), q11 = F(ix1, iy1);
-    const float4 f = make_float4(w00 * q00.x + w10 * q10.x + w01 * q01.x + w11 * q11.x,
-                                 w00 * q00.y + w10 * q10.y + w01 * q01.y + w11 * q11.y,
-                                 w00 * q00.z + w10 * q10.z + w01 * q01.z + w11 * q11.z,
-                                 w00 * q00.w + w10 * q10.w + w01 * q01.w + w11 * q11.w);
-    const float m = fminf(fmaxf(w00 * M(ix, iy) + w10 * M(ix1, iy) + w01 * M(ix, iy1) + w11 * M(ix1, iy1), 0.0f), 1.0f);
+    float4 f = make_float4(w00 * q00.x + w10 * q10.x + w01 * q01.x + w11 * q11.x,
+                           w00 * q00.y + w10 * q10.y + w01 * q01.y + w11 * q11.y,
+                           w00 * q00.z + w10 * q10.z + w01 * q01.z + w11 * q11.z,
+                           w00 * q00.w + w10 * q10.w + w01 * q01.w + w11 * q11.w);
+    float m = fminf(fmaxf(w00 * M(ix, iy) + w10 * M(ix1, iy) + w01 * M(ix, iy1) + w11 * M(ix1, iy1), 0.0f), 1.0f);
+    // (TimeSample::scale0 / scale1 / maskOdds: a field reused from a nearby time)
+    f.x *= s0;
+    f.y *= s0;
+    f.z *= s1;
+    f.w *= s1;
+    if (odds != 1.0f)
+        m = m * odds / (m * odds + (1.0f - m));
     const float sx = (float)W / aw, sy = (float)H / ah;
     float4 r;
     if (vectors)
@@ -660,6 +667,7 @@ public:
     }
 
     std::string Describe() const override { return desc_; }
+    bool ScalesSampleFields() const override { return true; }
 
     // host: work in the host's CUDA context (see HostDevice), else in one of
     // our own on device 0.
@@ -773,6 +781,8 @@ public:
             cudaEventRecord(ev_[2], nullptr);
         }
         const dim3 b(16, 16), g = Grid(W, H, b);
+        const void* upFlow = nullptr; // the field now on the GPU
+        const void* upMask = nullptr;
         for (int i = 0; i < nSamples && ok; ++i)
         {
             const TimeSample& s = samples[i];
@@ -789,11 +799,17 @@ public:
                 Fail(err, "out of GPU memory (field)");
                 break;
             }
-            cudaError_t ue = cudaMemcpy2D(fieldFlow_.ptr, fieldFlow_.pitch, f.flow, f.flowRowBytes,
-                                          (size_t)f.width * 16, f.height, cudaMemcpyHostToDevice);
-            if (ue == cudaSuccess)
-                ue = cudaMemcpy2D(fieldMask_.ptr, fieldMask_.pitch, f.mask, f.maskRowBytes, (size_t)f.width * 4,
+            cudaError_t ue = cudaSuccess;
+            if (f.flow != upFlow || f.mask != upMask)
+            {
+                ue = cudaMemcpy2D(fieldFlow_.ptr, fieldFlow_.pitch, f.flow, f.flowRowBytes, (size_t)f.width * 16,
                                   f.height, cudaMemcpyHostToDevice);
+                if (ue == cudaSuccess)
+                    ue = cudaMemcpy2D(fieldMask_.ptr, fieldMask_.pitch, f.mask, f.maskRowBytes, (size_t)f.width * 4,
+                                      f.height, cudaMemcpyHostToDevice);
+                upFlow = f.flow;
+                upMask = f.mask;
+            }
             ok = ue == cudaSuccess;
             if (!ok)
             {
@@ -805,7 +821,7 @@ public:
             KRifeAccum<<<g, b>>>((const char*)a.ptr, a.pitch, (const char*)c.ptr, c.pitch, W, H,
                                  (const float4*)fieldFlow_.ptr, fieldFlow_.pitch, (const float*)fieldMask_.ptr,
                                  fieldMask_.pitch, f.width, f.height, showVectors ? 1.0f : s.weight, (char*)out_.ptr,
-                                 out_.pitch, i == 0 ? 1 : 0, showVectors ? 1 : 0);
+                                 out_.pitch, i == 0 ? 1 : 0, showVectors ? 1 : 0, s.scale0, s.scale1, s.maskOdds);
             if (showVectors)
                 break;
         }

@@ -9,7 +9,7 @@ namespace oe::rife
 
 bool RenderShutter(Engine& rife, gpu::Engine& gpu, const ShutterFrames& f, const ChannelOrder& order, bool argb8,
                    double t, double halfWidth, int nSamples, int maxPixels, bool showVectors, void* out,
-                   size_t outRowBytes, ShutterStats* stats, std::string* err)
+                   size_t outRowBytes, ShutterStats* stats, std::string* err, int samplesPerPass)
 {
     using Clock = std::chrono::steady_clock;
     if (!f.A || !f.B)
@@ -40,6 +40,36 @@ bool RenderShutter(Engine& rife, gpu::Engine& gpu, const ShutterFrames& f, const
         ts[seg + 1].push_back((float)(ti - seg));
     }
 
+    // samplesPerPass > 1: groups of neighbouring samples share a pass at
+    // their mean time. sampleT: every sample's own time; pass: which of the
+    // segment's passes it uses; ts becomes the passes' times.
+    if (!gpu.ScalesSampleFields())
+        samplesPerPass = 1;
+    std::vector<float> sampleT[3];
+    std::vector<int> pass[3];
+    for (int k = 0; k < 3; ++k)
+    {
+        sampleT[k] = ts[k];
+        const int m = (int)ts[k].size();
+        pass[k].resize(m);
+        const int a = samplesPerPass > 1 ? (m + samplesPerPass - 1) / samplesPerPass : m;
+        std::vector<float> mean(a, 0.0f);
+        std::vector<int> count(a, 0);
+        for (int j = 0; j < m; ++j)
+        {
+            const int g = a == m ? j : j * a / m;
+            pass[k][j] = g;
+            mean[g] += ts[k][j];
+            ++count[g];
+        }
+        if (a != m)
+        {
+            for (int g = 0; g < a; ++g)
+                mean[g] /= (float)count[g];
+            ts[k] = mean;
+        }
+    }
+
     // frames used, compacted for the GPU call
     std::vector<gpu::HostImage> frames;
     int index[4] = {-1, -1, -1, -1};
@@ -55,6 +85,7 @@ bool RenderShutter(Engine& rife, gpu::Engine& gpu, const ShutterFrames& f, const
 
     // every segment in one call: each frame is prepared for RIFE once
     Segment segs[3];
+    int segK[3] = {0, 0, 0}; // which of ts / sampleT / pass
     int nSegs = 0;
     for (int seg = -1; seg <= 1; ++seg)
     {
@@ -63,6 +94,7 @@ bool RenderShutter(Engine& rife, gpu::Engine& gpu, const ShutterFrames& f, const
         segs[nSegs].a = seg + 1; // indices into src
         segs[nSegs].b = seg + 2;
         segs[nSegs].ts = std::move(ts[seg + 1]);
+        segK[nSegs] = seg + 1;
         ++nSegs;
     }
     std::vector<gpu::TimeSample> samples;
@@ -74,13 +106,23 @@ bool RenderShutter(Engine& rife, gpu::Engine& gpu, const ShutterFrames& f, const
     for (int i = 0; i < nSegs; ++i)
     {
         const int i0 = use(segs[i].a), i1 = use(segs[i].b);
-        for (const Field& fl : segs[i].fields)
+        const int k = segK[i];
+        st.passes += (int)segs[i].fields.size();
+        for (size_t j = 0; j < sampleT[k].size(); ++j)
         {
+            const Field& fl = segs[i].fields[pass[k][j]];
             gpu::TimeSample s;
             s.frame0 = i0;
             s.frame1 = i1;
             s.weight = 1.0f / n;
             s.field = {fl.flow.data, fl.flow.step, fl.mask.data, fl.mask.step, fl.flow.cols, fl.flow.rows};
+            const float tj = sampleT[k][j], ta = segs[i].ts[pass[k][j]];
+            if (tj != ta) // the pass was run for another time: motion scaled to this one
+            {
+                s.scale0 = ta > 1e-4f ? tj / ta : 1.0f;
+                s.scale1 = 1.0f - ta > 1e-4f ? (1.0f - tj) / (1.0f - ta) : 1.0f;
+                s.maskOdds = s.scale0 > 1e-6f ? std::min(1e6f, s.scale1 / s.scale0) : 1e6f;
+            }
             samples.push_back(s);
         }
     }

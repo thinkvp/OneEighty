@@ -16,6 +16,7 @@ whenever Premiere would drop frames: clips at 100% speed, and slowed-down files
 | *Advanced* ▸ Fast playback | On (default): during playback and at reduced resolution (1/2, 1/4) the frame is built from Premiere's own frame and the neighbouring output frame the effect kept a copy of, with no extra source frames fetched (each fetch costs ~0.5 s on long-GOP footage). Less exact than the full path, so paused frames, rendered previews and exports never use it. Off: every frame takes the full path. Premiere only (see `PreviewFrame` in OneEighty.cpp). |
 | *Advanced* ▸ High samples | RIFE in-between frames averaged per output frame, one network pass each (default 6; slider 2–16, typed up to 32). RIFE time scales with it; below ~4 a fast object's streak can break into steps. Quality High only. |
 | *Advanced* ▸ High analysis size | Size RIFE works at: 540p · 720p · **1080p** (default) · 1440p, as a pixel budget (the frame is never scaled up). RIFE time scales roughly with pixel count; below 1080p cost 0.9–1.5 dB on the UHD tests (softer edges on fast motion). Quality High only. |
+| *Advanced* ▸ High RIFE passes | How many samples share one network pass: Every sample · **Every 2nd sample** (default) · Every 3rd sample. Sharing samples take a pass run at their mean time and scale its motion to their own moment, so a High frame needs about 3–4 or 2–3 passes instead of 6. Premiere, UHD 32-bit float, RTX 5070 Ti, sustained: 5.6 frames/s (every sample) → 7.3 → 9.0; offline per frame 160–170 ms → ~120 ms → 78–101 ms. A moving outline is placed off by its speed × the time to the shared pass (~0.07 source frames for every 2nd, where the two samples err in opposite directions; ~0.14 for the outer samples of every 3rd). Side by side in Premiere on real footage (Dec 2026) neither could be told from every sample; every 2nd is the default for its margin. "Every sample" is the behaviour up to v0.11; clips saved before this control existed open on the default. CUDA engine only so far: on macOS every sample is still rendered. Quality High only. |
 | *Advanced* ▸ Source shutter angle | Shutter the footage was shot with (default 180°). |
 | *Advanced* ▸ Source fps (0 = auto) | The clip's frame rate before any speed change; auto reads Premiere's original clip rate. |
 | *Advanced* ▸ View | Result · Motion vectors (hue = direction, colour strength = speed, full at 1% of frame width per source frame; still areas grey). Shows why a shot artefacts. |
@@ -47,7 +48,9 @@ newer) and driver are present; otherwise everything runs on the CPU.
 over the shutter window around the output time; each sample is an in-between
 frame from the RIFE v4.6 network (Practical-RIFE, MIT) between the two source
 frames around its time (the frame before A / after B are fetched when the
-window reaches them), and the samples are averaged. The network runs with ncnn
+window reaches them), and the samples are averaged. By default two
+neighbouring samples share one network pass and scale its motion to their own
+moment (*High RIFE passes* above). The network runs with ncnn
 on the GPU through Vulkan (`RifeFlow.cpp`, which also carries RIFE's custom
 Warp layer). It only supplies the motion and the blend mask (the network's own
 last step is `mask × warp(frame0) + (1 − mask) × warp(frame1)`): the warping and

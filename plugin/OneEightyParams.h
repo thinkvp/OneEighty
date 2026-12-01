@@ -26,6 +26,7 @@ enum
     OE_FAST_PLAYBACK,  // playback without in-between frames (see PreviewFrame in OneEighty.cpp)
     OE_RIFE_SAMPLES,   // High: RIFE in-between frames per output frame
     OE_RIFE_SIZE,      // High: RIFE analysis size
+    OE_RIFE_PASSES,    // High: how many samples share one RIFE pass
     OE_SRC_SHUTTER,
     OE_SRC_FPS,
     OE_VIEW,
@@ -56,6 +57,7 @@ enum
     OE_RIFE_SAMPLES_DISK_ID = 16,
     OE_RIFE_SIZE_DISK_ID = 17,
     OE_FAST_PLAYBACK_DISK_ID = 18,
+    OE_RIFE_PASSES_DISK_ID = 19,
 };
 
 // Rendering: Premiere's GPU filter API only delivers whole timeline frames
@@ -109,6 +111,28 @@ enum
     OE_RIFE_SIZE_COUNT = OE_RIFE_SIZE_1440
 };
 #define OE_RIFE_SIZE_CHOICES "540p (fastest)|720p|1080p|1440p (slowest)"
+
+// High RIFE passes: a network pass costs ~17 ms at 1080p on an RTX 5070 Ti,
+// and one per sample was most of a High frame. So 2 (default) or 3
+// neighbouring samples share a pass run at their mean time, each scaling its
+// motion to its own moment (rife/RifeShutter.h); "Every sample" is the
+// behaviour up to v0.11. A moving outline is placed off by speed x the time
+// to the shared pass: ~0.07 source frames for every 2nd (and the two samples
+// err in opposite directions), ~0.14 for the outer samples of every 3rd.
+// Judged by eye in Premiere, side by side on real footage (2 Dec 2026):
+// neither every 2nd nor every 3rd could be told from every sample; every 2nd
+// is the default for its margin on footage nobody has looked at. UHD float,
+// RTX 5070 Ti, sustained: 5.6 frames/s (every sample), 7.3, 9.0. CUDA engine
+// only so far (Metal renders every sample whatever is set).
+enum
+{
+    OE_RIFE_PASSES_EVERY = 1,
+    OE_RIFE_PASSES_2ND,
+    OE_RIFE_PASSES_3RD,
+    OE_RIFE_PASSES_COUNT = OE_RIFE_PASSES_3RD
+};
+#define OE_RIFE_PASSES_DEFAULT OE_RIFE_PASSES_2ND
+#define OE_RIFE_PASSES_CHOICES "Every sample|Every 2nd sample (faster)|Every 3rd sample (fastest)"
 
 namespace oe
 {

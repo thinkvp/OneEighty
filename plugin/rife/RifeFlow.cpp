@@ -262,6 +262,8 @@ public:
         opt.use_vulkan_compute = true;
         opt.use_fp16_packed = true;
         opt.use_fp16_storage = true;
+        // (16-bit arithmetic: no faster on an RTX 5070 Ti, Dec 2026 - 134 ms either
+        // way for 6 passes at 1080p - and the output differs slightly: left off)
         opt.use_fp16_arithmetic = false;
         opt.use_int8_storage = false;
         opt.num_threads = 1;

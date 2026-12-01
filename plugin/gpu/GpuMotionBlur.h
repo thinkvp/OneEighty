@@ -98,6 +98,12 @@ struct TimeSample
     int frame0 = 0, frame1 = 1; // indices into the frames passed to ProcessSamples
     float weight = 1.0f;
     HostField field;
+    // A field estimated for a nearby time and reused for this sample ("High
+    // RIFE passes"): frame0's motion times scale0, frame1's times scale1, and
+    // the odds of the mask (frame0 : frame1) times maskOdds. Only engines
+    // that say so (Engine::ScalesSampleFields) apply them. Consecutive
+    // samples that share a field (same pointers) upload it once.
+    float scale0 = 1.0f, scale1 = 1.0f, maskOdds = 1.0f;
 };
 
 #ifdef _WIN32
@@ -132,6 +138,10 @@ public:
 
     // For the log, e.g. "Metal: Apple M1" (empty when the engine doesn't say).
     virtual std::string Describe() const { return {}; }
+
+    // Whether ProcessSamples applies TimeSample::scale0 / scale1 / maskOdds
+    // (CUDA: yes; Metal: not yet, so every sample needs a field of its own).
+    virtual bool ScalesSampleFields() const { return false; }
 
     // Calls are thread-safe (serialised per engine). `out` has the layout of
     // the inputs (8-bit with the same byte order, or float).

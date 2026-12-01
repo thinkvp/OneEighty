@@ -233,6 +233,11 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef*[], PF_
     PF_ADD_POPUP("High analysis size", OE_RIFE_SIZE_COUNT, OE_RIFE_SIZE_1080, OE_RIFE_SIZE_CHOICES,
                  OE_RIFE_SIZE_DISK_ID);
 
+    // (see OE_RIFE_PASSES_CHOICES in OneEightyParams.h)
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_POPUP("High RIFE passes", OE_RIFE_PASSES_COUNT, OE_RIFE_PASSES_DEFAULT, OE_RIFE_PASSES_CHOICES,
+                 OE_RIFE_PASSES_DISK_ID);
+
     AEFX_CLR_STRUCT(def);
     PF_ADD_FLOAT_SLIDERX("Source shutter angle", 1, 360, 1, 360, 180, PF_Precision_INTEGER, 0, 0,
                          OE_SRC_SHUTTER_DISK_ID);
@@ -1149,10 +1154,11 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
                 rifeSamples = std::clamp((int)std::lround(params[OE_RIFE_SAMPLES]->u.fs_d.value),
                                          OE_RIFE_SAMPLES_MIN, OE_RIFE_SAMPLES_MAX);
                 rifePixels = oe::RifeMaxPixels(params[OE_RIFE_SIZE]->u.pd.value);
+                const int perPass = std::clamp((int)params[OE_RIFE_PASSES]->u.pd.value, 1, (int)OE_RIFE_PASSES_COUNT);
                 if (!cuts.ab) // (two shots: nothing to interpolate between; rendered as Normal below)
                 {
                     done = oe::rife::RenderShutter(*rife, *eng, sf, order, argb && !outFloat, t, hw, rifeSamples,
-                                                   rifePixels, vectors, out.data, out.step, &rstats, &gerr);
+                                                   rifePixels, vectors, out.data, out.step, &rstats, &gerr, perPass);
                     path = done ? "rife" : "hybrid (rife failed)";
                 }
             }
@@ -1355,8 +1361,9 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
         char extraInfo[160] = "";
         if (rstats.samples)
             snprintf(extraInfo, sizeof(extraInfo),
-                     " | rife: %d samples (set %d) from %d pair(s) at <=%.1f MP, RIFE %.0fms, warp %.1fms",
-                     rstats.samples, rifeSamples, rstats.pairs, rifePixels / 1e6, rstats.rifeMs, rstats.gpuMs);
+                     " | rife: %d samples (set %d) in %d passes from %d pair(s) at <=%.1f MP, RIFE %.0fms, warp %.1fms",
+                     rstats.samples, rifeSamples, rstats.passes, rstats.pairs, rifePixels / 1e6, rstats.rifeMs,
+                     rstats.gpuMs);
         Log("[%s] render%s%s%s forceCpu=%d t=%d/%u view=%d %dx%d ds=%d/%d quality=%d %s | srcFps=%.3f (%s) speed=%.2f timeline=%.3f "
             "(src frames/out %.2f; host orig=%.3f media=%.3f) | "
             "timing=%s p=%.3f a=%.3f d1:%s d2:%s | halfWidth=%.3f q=%d | fetch=%.1fms (d1 %.1fms, d2 %.1fms, %d frames) compute=%.1fms "

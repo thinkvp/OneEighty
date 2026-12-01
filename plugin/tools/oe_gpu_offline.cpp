@@ -10,6 +10,9 @@
 //                  default: Normal (DIS MEDIUM motion)
 //   OE_DIS=fast    DIS FAST preset instead of MEDIUM (experiments)
 //   OE_SAMPLES=n   High: samples per output frame (default 6, as the effect)
+//   OE_PER_PASS=n  High: n neighbouring samples share one RIFE pass (the
+//                  effect's "High RIFE passes"; default 2, as the effect;
+//                  1 = a pass per sample, as up to v0.11)
 //   OE_RIFE_PIXELS=n  High: RIFE analysis size limit in pixels (default 2100000)
 //   OE_FLOAT=1     run as 32-bit float (Premiere 32-bit); 2 = input x1.5 to
 //                  check values above 1.0 pass through unclipped
@@ -142,6 +145,10 @@ int Run(int argc, char** argv)
     int nSamples = 6;
     if (const std::string v = EnvStr("OE_SAMPLES"); !v.empty())
         nSamples = std::max(1, std::atoi(v.c_str()));
+    int perPass = 2;
+    if (const std::string v = EnvStr("OE_PER_PASS"); !v.empty())
+        perPass = std::max(1, std::atoi(v.c_str()));
+    int passesTotal = 0, passFrames = 0;
     int rifePixels = 2100000;
     if (const std::string v = EnvStr("OE_RIFE_PIXELS"); !v.empty())
         rifePixels = std::max(4096, std::atoi(v.c_str()));
@@ -329,8 +336,12 @@ int Run(int argc, char** argv)
             if (cuts.ab)
                 ok = renderCut(A, t, &st, &err);
             else
+            {
                 ok = oe::rife::RenderShutter(*rife, *eng, f, order, argb && !useFloat, t, s.halfWidth, nSamples,
-                                             rifePixels, s.showVectors, outPtr, outStep, &rs, &err);
+                                             rifePixels, s.showVectors, outPtr, outStep, &rs, &err, perPass);
+                passesTotal += rs.passes;
+                ++passFrames;
+            }
             tFlow = rs.rifeMs;
             st.gpuMs = rs.gpuMs;
         }
@@ -445,6 +456,11 @@ int Run(int argc, char** argv)
     if (useFloat)
         std::printf("float output: max value %.3f, %.2f%% of components above 1.0 (input gain %.1f)\n", outMax,
                     100.0 * above1 / std::max(1.0, comps), gain);
+    if (passFrames)
+    {
+        std::printf("High: %d samples, %.2f RIFE passes per frame", nSamples, (double)passesTotal / passFrames);
+        std::fputc(10, stdout);
+    }
     if (cutFrames || cutSides)
         std::printf("shot changes: %d output frames from the nearer frame alone, %d neighbours left out of the motion\n",
                     cutFrames, cutSides);

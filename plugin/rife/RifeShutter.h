@@ -30,6 +30,7 @@ struct ShutterStats
 {
     int samples = 0;
     int pairs = 0;     // RIFE frame pairs used (1..3)
+    int passes = 0;    // network passes
     double rifeMs = 0; // network (incl. upload/download)
     double gpuMs = 0;  // warping + averaging
 };
@@ -39,7 +40,13 @@ struct ShutterStats
 // whether that is A,R,G,B). maxPixels: RIFE analysis size limit.
 bool RenderShutter(Engine& rife, gpu::Engine& gpu, const ShutterFrames& f, const ChannelOrder& order, bool argb8,
                    double t, double halfWidth, int nSamples, int maxPixels, bool showVectors, void* out,
-                   size_t outRowBytes, ShutterStats* stats, std::string* err);
+                   size_t outRowBytes, ShutterStats* stats, std::string* err, int samplesPerPass = 1);
+// samplesPerPass ("High RIFE passes"; the effect's default is 2; 1 = every
+// sample its own pass):
+// neighbouring samples of a segment share one network pass at their mean
+// time; each then scales that pass's motion to its own time (linear motion
+// assumed) instead of running the network itself. Ignored (1) on an engine
+// that can't scale a sample's field (gpu::Engine::ScalesSampleFields).
 
 // Whether the window around t needs P / N (so the caller can fetch them).
 inline bool NeedsPrev(double t, double halfWidth) { return t - halfWidth < 0.0; }
