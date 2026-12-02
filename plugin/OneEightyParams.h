@@ -10,7 +10,7 @@
 // Keep in sync with AE_Effect_Version in OneEightyPiPL.r
 #define MAJOR_VERSION 0
 #define MINOR_VERSION 12
-#define BUG_VERSION   0
+#define BUG_VERSION   1
 #define STAGE_VERSION PF_Stage_DEVELOP
 #define BUILD_VERSION 1
 

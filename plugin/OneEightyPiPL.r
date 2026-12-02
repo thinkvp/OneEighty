@@ -22,8 +22,8 @@ resource 'PiPL' (16000) {
 #endif
 		AE_PiPL_Version { 2, 0 },
 		AE_Effect_Spec_Version { PF_PLUG_IN_VERSION, PF_PLUG_IN_SUBVERS },
-		/* PF_VERSION(0,12,0,DEVELOP,1) = (12<<15)|1 */
-		AE_Effect_Version { 393217 },
+		/* PF_VERSION(0,12,1,DEVELOP,1) = (12<<15)|(1<<11)|1 */
+		AE_Effect_Version { 395265 },
 		AE_Effect_Info_Flags { 0 },
 		/* PF_OutFlag_WIDE_TIME_INPUT | PF_OutFlag_SEND_UPDATE_PARAMS_UI */
 		AE_Effect_Global_OutFlags { 0x04000002 },

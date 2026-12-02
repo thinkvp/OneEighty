@@ -2,6 +2,10 @@
 // Premiere's GPU through its MediaCore GPU Device Suite (Windows). Kept apart
 // from OneEighty.cpp: the Premiere SDK's headers clash with the After Effects
 // SDK's (PrSDKString), so only this file includes them.
+//
+// PremiereGpu.cpp also exports xGPUFilterEntry, a Premiere GPU filter that
+// declines every instance. OneEighty does not render through it; without it
+// Premiere 26.3 drops the other effects' GPU filters to software (see there).
 
 #include "gpu/GpuMotionBlur.h"
 
