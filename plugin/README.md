@@ -11,12 +11,13 @@ whenever Premiere would drop frames: clips at 100% speed, and slowed-down files
 | Control | Meaning |
 |---|---|
 | **Shutter angle** | Look to simulate at the timeline rate (default 180°; 360° = maximum smear). Slider 90–360 (typed 0–720): at or below the footage's own exposure (source angle × timeline fps ÷ source frames per timeline second) `BlurHalfWidth` returns 0. |
-| **Quality** | **Normal** (default): motion estimated with DIS optical flow at 960 px wide (MEDIUM preset), on the GPU with the blur (OpenCV DIS on the CPU when there's no GPU engine). **High**: the shutter integrated from RIFE in-between frames (6 by default, see below); falls back to Normal without a GPU engine, Vulkan or the model. Until v0.10 this was Normal (DIS FAST) / High (DIS MEDIUM) / Extra High (RIFE): with motion on the GPU, FAST saved ~4 ms per UHD frame for 0.4 dB, so it went. |
+| **Quality** | Default: **High** (since Dec 2026, chosen for Windows with the TensorRT engine, see *High engine*; without it High is several times slower than Normal). **Normal**: motion estimated with DIS optical flow at 960 px wide (MEDIUM preset), on the GPU with the blur (OpenCV DIS on the CPU when there's no GPU engine). **High**: the shutter integrated from RIFE in-between frames (6 by default, see below); falls back to Normal without a GPU engine, Vulkan or the model. Until v0.10 this was Normal (DIS FAST) / High (DIS MEDIUM) / Extra High (RIFE): with motion on the GPU, FAST saved ~4 ms per UHD frame for 0.4 dB, so it went. |
 | **Exact frame timing** | On (default): each output frame is built at its exact timeline moment from the two source frames either side, so motion advances evenly (removes the 2/3-frame judder of 59.94p → 25p). Off: Premiere's own frame choice, blur only. No visible difference for 50p → 25p. |
 | *Advanced* ▸ Fast playback | On (default): during playback and at reduced resolution (1/2, 1/4) the frame is built from Premiere's own frame and the neighbouring output frame the effect kept a copy of, with no extra source frames fetched (each fetch costs ~0.5 s on long-GOP footage). Less exact than the full path, so paused frames, rendered previews and exports never use it. Off: every frame takes the full path. Premiere only (see `PreviewFrame` in OneEighty.cpp). |
 | *Advanced* ▸ High samples | RIFE in-between frames averaged per output frame, one network pass each (default 6; slider 2–16, typed up to 32). RIFE time scales with it; below ~4 a fast object's streak can break into steps. Quality High only. |
 | *Advanced* ▸ High analysis size | Size RIFE works at: 540p · 720p · **1080p** (default) · 1440p, as a pixel budget (the frame is never scaled up). RIFE time scales roughly with pixel count; below 1080p cost 0.9–1.5 dB on the UHD tests (softer edges on fast motion). Quality High only. |
 | *Advanced* ▸ High RIFE passes | How many samples share one network pass: Every sample · **Every 2nd sample** (default) · Every 3rd sample. Sharing samples take a pass run at their mean time and scale its motion to their own moment, so a High frame needs about 3–4 or 2–3 passes instead of 6. Premiere, UHD 32-bit float, RTX 5070 Ti, sustained: 5.6 frames/s (every sample) → 7.3 → 9.0; offline per frame 160–170 ms → ~120 ms → 78–101 ms. A moving outline is placed off by its speed × the time to the shared pass (~0.07 source frames for every 2nd, where the two samples err in opposite directions; ~0.14 for the outer samples of every 3rd). Side by side in Premiere on real footage (Dec 2026) neither could be told from every sample; every 2nd is the default for its margin. "Every sample" is the behaviour up to v0.11; clips saved before this control existed open on the default. CUDA engine only so far: on macOS every sample is still rendered. Quality High only. |
+| *Advanced* ▸ High engine | What runs the RIFE network: Standard (ncnn on Vulkan, every platform) · **TensorRT if available** (default since Dec 2026). TensorRT runs the same network with NVIDIA TensorRT for RTX inside the GPU engine's own CUDA context (`rife/RifeTrt.cpp`, `ProcessShutter` in `gpu/GpuMotionBlur.cu`): the frames are reduced on the GPU and each sample is warped straight from the field on the device, so nothing is transferred and no Vulkan device or second CUDA context is involved. The model is rebuilt as ONNX layer by layer from the ncnn model the plugin ships anyway (`deps/make_rife_trt_models.py`; nothing else goes in), reworked to take the time as a number and return motion and mask, with its arithmetic in 16-bit; in 32-bit it reproduces the ncnn engine's High frames to 0.005-0.015 of 255 on average, in 16-bit to about 0.07, and side by side in Premiere it looked the same. (A 32-bit choice existed for a day: same look, more work, dropped.) Results can differ by one level in a few pixels from one start of the host to the next (TensorRT compiles the engine for the GPU at each start). Windows builds made with the TensorRT for RTX SDK under `deps\tensorrt-rtx` only: `build.bat` then prebuilds the engine with NVIDIA's tool and copies it and the runtime DLL (~230 MB) to `build\tensorrt-rtx`; the plugin links the runtime delay-loaded and works without it. Anything missing (macOS, a build or an install without it, a GPU it does not support: the prebuilt engine targets RTX 30-series and newer) or failing: the standard engine, for the same frame. The runtime is NVIDIA's, under NVIDIA's licence, not MIT: it stays out of this repository. `release/make_release.py` packages the folder (runtime, engine, the notice of NVIDIA's licence and NVIDIA's own open-source notices) into the Windows zip and installer whenever the build has it (`--no-tensorrt` leaves it out), and `THIRD_PARTY_NOTICES.md` carries the notice. That licence does not allow publishing performance figures, which is why this page gives none for it. Quality High only. |
 | *Advanced* ▸ Source shutter angle | Shutter the footage was shot with (default 180°). |
 | *Advanced* ▸ Source fps (0 = auto) | The clip's frame rate before any speed change; auto reads Premiere's original clip rate. |
 | *Advanced* ▸ View | Result · Motion vectors (hue = direction, colour strength = speed, full at 1% of frame width per source frame; still areas grey). Shows why a shot artefacts. |
@@ -265,7 +266,35 @@ for the GPU path (Vulkan for Quality High comes with it); the plugin loads and
 runs CPU-only without it. Close Premiere
 before rebuilding (it locks the .aex); restart it to load the new build.
 
-## macOS (in progress)
+## macOS (on hold since v0.11.0)
+
+**Status, Dec 2026.** v0.11.0 is the last version built and tested on a Mac;
+the branch `mac-v0.11` points at it. The Mac code stays in `main`, but
+everything since has been written and tested on Windows only, so expect to fix
+things before it builds again. For whoever picks it up:
+
+- *Shared code that changed and has never been compiled on macOS:*
+  `OneEighty.cpp` (playback frame store with its clean-up thread, cut guard,
+  frame ids, new controls), `MotionBlur.cpp/.h` (`FindCuts`), `rife/RifeFlow`
+  and `rife/RifeShutter` (all segments in one call, shared passes),
+  `gpu/GpuMotionBlur.h` (new virtuals with defaults, `HostImage::id`,
+  `TimeSample` scale factors), `tools/oe_gpu_offline.cpp`. `rife/RifeTrt.*` is
+  Windows only and not in `CMakeLists.txt`.
+- *What the Metal engine doesn't have (CUDA only):* the batched motion
+  estimates (`BatchIn` in `gpu/DisFlowCuda.cuh`; the same change fits
+  `DisFlowMetal.inl`), reuse of motion-only frames (`HostImage::id`), the scale
+  factors that let samples share a RIFE pass (three floats in the warp kernel;
+  until then `ScalesSampleFields()` is false and every sample runs the
+  network), and `ProcessShutter` (fields made on the device).
+- *Controls that do nothing on macOS:* **High RIFE passes** and **High
+  engine**. Quality defaults to High, which on macOS means RIFE through
+  MoltenVK, the slowest path there: Normal would be the sensible Mac default.
+- *The Mac counterpart of the TensorRT engine* would be Core ML: the reworked
+  network (`deps/make_rife_trt_models.py`: frames and time in, motion and mask
+  out) is the natural starting point for a conversion. Untried.
+- *CI:* `.github/workflows/macos.yml` no longer runs on pushes to `main`; run
+  it by hand (Actions > macOS build > Run workflow) or push a branch named
+  `mac...`.
 
 Apple Silicon only. Metal engine (`gpu/MetalMotionBlur.mm`, a port of
 `gpu/GpuMotionBlur.cu`) and Quality High (ncnn through MoltenVK, warping in
@@ -286,9 +315,10 @@ deps/setup_deps_mac.sh          # once: vcpkg + static OpenCV (arm64, macOS 12+)
 cmake -S plugin -B plugin/build-mac -DCMAKE_BUILD_TYPE=Release
 cmake --build plugin/build-mac  # -> plugin/build-mac/OneEighty.plugin (ad-hoc signed)
 ```
-Needs the Xcode command line tools and CMake. GitHub Actions builds the same on
-every push (`.github/workflows/macos.yml`; the SDK comes from a private repo,
-see the comment at the top of that file) and attaches `OneEighty-mac-arm64.zip`.
+Needs the Xcode command line tools and CMake. GitHub Actions builds the same
+(`.github/workflows/macos.yml`, on pushes to `mac...` branches, pull requests
+and by hand; the SDK comes from a private repo, see the comment at the top of
+that file) and attaches `OneEighty-mac-arm64.zip`.
 
 Install for testing (Premiere closed):
 ```

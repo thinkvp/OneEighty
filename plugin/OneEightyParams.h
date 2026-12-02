@@ -9,7 +9,7 @@
 
 // Keep in sync with AE_Effect_Version in OneEightyPiPL.r
 #define MAJOR_VERSION 0
-#define MINOR_VERSION 11
+#define MINOR_VERSION 12
 #define BUG_VERSION   0
 #define STAGE_VERSION PF_Stage_DEVELOP
 #define BUILD_VERSION 1
@@ -27,6 +27,7 @@ enum
     OE_RIFE_SAMPLES,   // High: RIFE in-between frames per output frame
     OE_RIFE_SIZE,      // High: RIFE analysis size
     OE_RIFE_PASSES,    // High: how many samples share one RIFE pass
+    OE_RIFE_ENGINE,    // High: what runs the RIFE network (test control)
     OE_SRC_SHUTTER,
     OE_SRC_FPS,
     OE_VIEW,
@@ -58,6 +59,7 @@ enum
     OE_RIFE_SIZE_DISK_ID = 17,
     OE_FAST_PLAYBACK_DISK_ID = 18,
     OE_RIFE_PASSES_DISK_ID = 19,
+    OE_RIFE_ENGINE_DISK_ID = 20,
 };
 
 // Rendering: Premiere's GPU filter API only delivers whole timeline frames
@@ -89,6 +91,12 @@ enum
 // Extra High (RIFE): with motion on the GPU, FAST saved only ~4 ms per UHD
 // frame for 0.4 dB, so it went. Same disk ID: saved v0.9 clips aren't migrated.
 #define OE_QUALITY_CHOICES "Normal|High"
+// High is the default since Dec 2026 (the author's own use: Windows with the
+// TensorRT engine, see "High engine"; High also fetches one source frame
+// fewer than Normal on cadences like 59.94p -> 25p). Without TensorRT (macOS,
+// other GPUs) High is several times slower than Normal: there Normal is the
+// setting to pick by hand.
+#define OE_QUALITY_DEFAULT OE_QUALITY_HIGH
 
 // High samples: RIFE in-between frames averaged per output frame (one
 // network pass each). 6: same look as 8 on a fast ball at 2x zoom, -0.2 dB on
@@ -133,6 +141,28 @@ enum
 };
 #define OE_RIFE_PASSES_DEFAULT OE_RIFE_PASSES_2ND
 #define OE_RIFE_PASSES_CHOICES "Every sample|Every 2nd sample (faster)|Every 3rd sample (fastest)"
+
+// High engine: what runs the RIFE network. Standard: ncnn on Vulkan (every
+// platform). TensorRT if available (default since Dec 2026): NVIDIA TensorRT
+// for RTX inside the GPU engine's CUDA context (rife/RifeTrt.h), with the
+// network in 16-bit; Windows builds made with the TensorRT SDK only, and only
+// when its files sit in the plugin's tensorrt-rtx folder. Anything missing
+// (macOS, a build or an install without it, a GPU it doesn't support) or
+// failing: the standard engine, for the same frame. Side by side in Premiere
+// it looked the same as Standard. The runtime is NVIDIA's, under their
+// licence, not MIT: release/make_release.py packages it with its notices.
+// Tried on one machine so far (RTX 5070 Ti, Premiere 26). No timings for it
+// here: NVIDIA's licence doesn't allow publishing performance figures.
+// (A 32-bit model was a third choice for a day: same look, more work per
+// frame, so it went. A clip saved on it opens as TensorRT.)
+enum
+{
+    OE_RIFE_ENGINE_STANDARD = 1,
+    OE_RIFE_ENGINE_TRT,
+    OE_RIFE_ENGINE_COUNT = OE_RIFE_ENGINE_TRT
+};
+#define OE_RIFE_ENGINE_DEFAULT OE_RIFE_ENGINE_TRT
+#define OE_RIFE_ENGINE_CHOICES "Standard|TensorRT if available"
 
 namespace oe
 {

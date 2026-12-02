@@ -9,17 +9,34 @@
 #ifndef RootDir
   #define RootDir ".."
 #endif
+; where the installer is written and README.txt was prepared (make_release.py --dist)
+#ifndef DistDir
+  #define DistDir RootDir + "\dist"
+#endif
+; /DWithTrt=1: the build carries NVIDIA TensorRT for RTX (plugin\build\tensorrt-rtx)
 
 #define AppName "OneEighty Motion Blur"
 #define Publisher "thinkvp"
 #define RepoURL "https://github.com/thinkvp/OneEighty"
 ; Adobe's shared plug-in folder, scanned by Premiere Pro, After Effects and Media Encoder
-#define PluginDir "{commonpf64}\Adobe\Common\Plug-ins\7.0\MediaCore\OneEighty"
+; /DTestRoot=<folder>: a dry-run installer that puts everything under that folder instead (the plug-in
+; in <folder>\plugin, the rest in <folder>\app), needs no administrator rights, has an identity of its
+; own and doesn't ask for Adobe apps to be closed: for checking what gets installed and removed.
+#ifdef TestRoot
+  #define PluginDir TestRoot + "\plugin"
+#else
+  #define PluginDir "{commonpf64}\Adobe\Common\Plug-ins\7.0\MediaCore\OneEighty"
+#endif
 
 [Setup]
 ; Keep AppId fixed forever: it ties upgrades and the uninstaller together.
+#ifdef TestRoot
+AppId={{6F1E3B8A-2C4D-4E9A-9B7C-1A80EE18D2E7}
+AppName={#AppName} (install test)
+#else
 AppId={{6F1E3B8A-2C4D-4E9A-9B7C-1A80EE180180}
 AppName={#AppName}
+#endif
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#Publisher}
@@ -29,17 +46,33 @@ AppUpdatesURL={#RepoURL}/releases
 VersionInfoVersion={#AppVersion}
 VersionInfoProductName={#AppName}
 VersionInfoCompany={#Publisher}
+#ifdef TestRoot
+DefaultDirName={#TestRoot}\app
+#else
 DefaultDirName={autopf}\thinkvp\OneEighty
+#endif
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=no
+#ifdef TestRoot
+PrivilegesRequired=lowest
+#else
 PrivilegesRequired=admin
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 LicenseFile={#RootDir}\LICENSE
-OutputDir={#RootDir}\dist
+#ifdef WithTrt
+; NVIDIA's runtime is not under that licence: its notice is shown before installing
+InfoBeforeFile={#RootDir}\release\NVIDIA-TensorRT-RTX-NOTICE.txt
+#endif
+OutputDir={#DistDir}
+#ifdef TestRoot
+OutputBaseFilename=OneEighty-v{#AppVersion}-setup-test
+#else
 OutputBaseFilename=OneEighty-v{#AppVersion}-setup
+#endif
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -50,12 +83,21 @@ UninstallDisplayIcon={app}\unins000.exe
 Source: "{#RootDir}\plugin\build\OneEighty.aex"; DestDir: "{#PluginDir}"; Flags: ignoreversion
 ; RIFE model for Quality "Extra High"
 Source: "{#RootDir}\plugin\build\rife-v4.6\*"; DestDir: "{#PluginDir}\rife-v4.6"; Flags: ignoreversion
-Source: "{#RootDir}\dist\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
+#ifdef WithTrt
+; NVIDIA TensorRT for RTX runtime, the RIFE engine for it and their notices (Quality High, "High engine")
+Source: "{#RootDir}\plugin\build\tensorrt-rtx\*"; DestDir: "{#PluginDir}\tensorrt-rtx"; Flags: ignoreversion
+#endif
+Source: "{#DistDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Source: "{#RootDir}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "{#RootDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; an earlier version's TensorRT files (another runtime version, or this release has none)
+Type: filesandordirs; Name: "{#PluginDir}\tensorrt-rtx"
+
 [UninstallDelete]
 Type: dirifempty; Name: "{#PluginDir}\rife-v4.6"
+Type: dirifempty; Name: "{#PluginDir}\tensorrt-rtx"
 Type: dirifempty; Name: "{#PluginDir}"
 
 [Messages]
@@ -129,7 +171,11 @@ begin
            'Remove it first to install the release version.', mbError, MB_OK);
     exit;
   end;
+#ifdef TestRoot
+  Result := True;
+#else
   Result := AdobeAppsClosed('install');
+#endif
 end;
 
 function InitializeUninstall(): Boolean;
@@ -140,5 +186,9 @@ begin
     MsgBox(ExpandConstant('{#PluginDir}') + ' is a link to a development build; not uninstalling.', mbError, MB_OK);
     exit;
   end;
+#ifdef TestRoot
+  Result := True;
+#else
   Result := AdobeAppsClosed('uninstall');
+#endif
 end;

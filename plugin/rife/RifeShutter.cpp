@@ -83,6 +83,50 @@ bool RenderShutter(Engine& rife, gpu::Engine& gpu, const ShutterFrames& f, const
         return index[k];
     };
 
+    // An engine working on the GPU engine's own device (TensorRT): one call
+    // does it all there, the frames reduced, the network run per pass and
+    // each sample warped from the field where it lies.
+    if (gpu::FieldSource* dev = rife.DeviceFields())
+    {
+        int aw = f.A->cols, ah = f.A->rows;
+        AnalysisSize(f.A->cols, f.A->rows, maxPixels, &aw, &ah);
+        std::vector<gpu::TimeSample> samples;
+        ShutterStats st;
+        for (int k = 0; k < 3; ++k)
+        {
+            if (sampleT[k].empty())
+                continue;
+            ++st.pairs;
+            st.passes += (int)ts[k].size();
+            const int i0 = use(k), i1 = use(k + 1);
+            for (size_t j = 0; j < sampleT[k].size(); ++j)
+            {
+                gpu::TimeSample s;
+                s.frame0 = i0;
+                s.frame1 = i1;
+                s.weight = 1.0f / n;
+                const float tj = sampleT[k][j], ta = ts[k][pass[k][j]];
+                s.passTime = ta;
+                if (tj != ta)
+                {
+                    s.scale0 = ta > 1e-4f ? tj / ta : 1.0f;
+                    s.scale1 = 1.0f - ta > 1e-4f ? (1.0f - tj) / (1.0f - ta) : 1.0f;
+                    s.maskOdds = s.scale0 > 1e-6f ? std::min(1e6f, s.scale1 / s.scale0) : 1e6f;
+                }
+                samples.push_back(s);
+            }
+        }
+        gpu::Stats gs;
+        const bool ok = gpu.ProcessShutter(frames.data(), (int)frames.size(), samples.data(), (int)samples.size(), aw,
+                                           ah, *dev, out, outRowBytes, showVectors, &gs, err);
+        st.samples = (int)samples.size();
+        st.rifeMs = gs.flowMs;
+        st.gpuMs = std::max(0.0, gs.gpuMs - gs.flowMs);
+        if (stats)
+            *stats = st;
+        return ok;
+    }
+
     // every segment in one call: each frame is prepared for RIFE once
     Segment segs[3];
     int segK[3] = {0, 0, 0}; // which of ts / sampleT / pass

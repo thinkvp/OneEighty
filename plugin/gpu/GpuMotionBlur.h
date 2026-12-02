@@ -104,6 +104,47 @@ struct TimeSample
     // that say so (Engine::ScalesSampleFields) apply them. Consecutive
     // samples that share a field (same pointers) upload it once.
     float scale0 = 1.0f, scale1 = 1.0f, maskOdds = 1.0f;
+    // ProcessShutter only: the time (0..1 between frame0 and frame1) the
+    // sample's field is estimated for. Consecutive samples with the same
+    // frames and passTime share one network pass.
+    float passTime = 0.0f;
+};
+
+// EXPERIMENT (CUDA engine; RIFE through TensorRT, rife/RifeTrt): a source of
+// interpolation fields that works on the engine's own GPU, in its CUDA
+// context, so neither RIFE's input nor its fields ever leave the device.
+// Device memory while the engine calls a FieldSource.
+class DeviceMemory
+{
+public:
+    virtual ~DeviceMemory() = default;
+    virtual void* Alloc(size_t bytes) = 0; // nullptr on failure
+    virtual void Free(void* p) = 0;
+};
+
+// One network pass's result on the device: flow = 4 x float32 per pixel
+// (f0x, f0y, f1x, f1y, analysis pixels), mask = float32 (weight of frame0).
+struct DeviceField
+{
+    const void* flow = nullptr;
+    size_t flowRowBytes = 0;
+    const void* mask = nullptr;
+    size_t maskRowBytes = 0;
+    int width = 0, height = 0;
+};
+
+class FieldSource
+{
+public:
+    virtual ~FieldSource() = default;
+    // Called by Engine::ProcessShutter with the engine's CUDA context current
+    // and its lock held (so never concurrently). frame0 / frame1: the frames
+    // at the analysis size on the device, planar R, G, B float32 0..1
+    // (3 x aw x ah values each); everything queued on them has finished.
+    // The field must be complete (no work pending) when this returns, and
+    // stays valid until the next call.
+    virtual bool Field(const float* frame0, const float* frame1, int aw, int ah, float t, DeviceMemory& mem,
+                       DeviceField* out, std::string* err) = 0;
 };
 
 #ifdef _WIN32
@@ -166,6 +207,20 @@ public:
     // showVectors: draw sample 0's frame0 motion instead.
     virtual bool ProcessSamples(const HostImage* frames, int nFrames, const TimeSample* samples, int nSamples,
                                 void* out, size_t outRowBytes, bool showVectors, Stats* stats, std::string* err) = 0;
+
+    // ProcessSamples with the fields made on the engine's own GPU (see
+    // FieldSource): the frames are reduced to aw x ah on the device, `src`
+    // is asked for a field per network pass (TimeSample::passTime; the
+    // samples' own `field` is not used) and each sample is warped straight
+    // from it. Engines without it return false.
+    virtual bool ProcessShutter(const HostImage* /*frames*/, int /*nFrames*/, const TimeSample* /*samples*/,
+                                int /*nSamples*/, int /*aw*/, int /*ah*/, FieldSource& /*src*/, void* /*out*/,
+                                size_t /*outRowBytes*/, bool /*showVectors*/, Stats* /*stats*/, std::string* err)
+    {
+        if (err)
+            *err = "fields on the GPU not available";
+        return false;
+    }
 
     // ProcessPair / Process with the motion estimated on the GPU from the
     // frames themselves (see FlowSettings). prev / next may be null (clip

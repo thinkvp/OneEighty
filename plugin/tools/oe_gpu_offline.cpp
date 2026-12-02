@@ -13,6 +13,12 @@
 //   OE_PER_PASS=n  High: n neighbouring samples share one RIFE pass (the
 //                  effect's "High RIFE passes"; default 2, as the effect;
 //                  1 = a pass per sample, as up to v0.11)
+//   OE_RIFE_TRT=path  High (built in only with the TensorRT for RTX SDK under
+//                  deps\tensorrt-rtx): run RIFE through TensorRT for RTX, as
+//                  the effect's "High engine" default does, instead of ncnn.
+//                  path: the prebuilt engine (build\tensorrt-rtx\
+//                  rife46_fields_fp16.engine) or a reworked model (.onnx);
+//                  TensorRT's DLLs are taken from that file's folder
 //   OE_RIFE_PIXELS=n  High: RIFE analysis size limit in pixels (default 2100000)
 //   OE_FLOAT=1     run as 32-bit float (Premiere 32-bit); 2 = input x1.5 to
 //                  check values above 1.0 pass through unclipped
@@ -44,6 +50,9 @@
 #include "../MotionBlur.h"
 #include "../gpu/GpuMotionBlur.h"
 #include "../rife/RifeShutter.h"
+#ifdef OE_TRT
+    #include "../rife/RifeTrt.h"
+#endif
 
 #include <opencv2/video/tracking.hpp> // DIS presets
 
@@ -182,7 +191,16 @@ int Run(int argc, char** argv)
     {
         const std::wstring model = ModelDirFromEnv();
         const auto tr = std::chrono::steady_clock::now();
-        rife = oe::rife::Engine::Create(!model.empty() ? model : oe::rife::DefaultModelDir(), &err);
+#ifdef OE_TRT
+        if (const std::string trt = EnvStr("OE_RIFE_TRT"); !trt.empty())
+        {
+            rife = oe::rife::CreateTrt(trt, &err);
+            if (rife)
+                std::puts("RIFE through TensorRT for RTX");
+        }
+        else
+#endif
+            rife = oe::rife::Engine::Create(!model.empty() ? model : oe::rife::DefaultModelDir(), &err);
         if (!rife)
         {
             std::fprintf(stderr, "RIFE: %s\n", err.c_str());
@@ -456,6 +474,8 @@ int Run(int argc, char** argv)
     if (useFloat)
         std::printf("float output: max value %.3f, %.2f%% of components above 1.0 (input gain %.1f)\n", outMax,
                     100.0 * above1 / std::max(1.0, comps), gain);
+    if (rife && !rife->Describe().empty())
+        std::puts(rife->Describe().c_str());
     if (passFrames)
     {
         std::printf("High: %d samples, %.2f RIFE passes per frame", nSamples, (double)passesTotal / passFrames);

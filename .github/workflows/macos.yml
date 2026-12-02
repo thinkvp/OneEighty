@@ -8,9 +8,12 @@
 # private repo holds the SDK as ae/Examples/... (the same layout as sdk/ here).
 name: macOS build
 
+# macOS is on hold since v0.11.0 (see "macOS" in plugin/README.md): main is no
+# longer built on every push. Still built: branches named mac..., pull
+# requests, and by hand (Actions > macOS build > Run workflow).
 on:
   push:
-    branches: [main, "mac**"]
+    branches: ["mac**"]
   pull_request:
   workflow_dispatch:
 

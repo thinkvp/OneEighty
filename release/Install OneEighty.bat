@@ -1,8 +1,9 @@
 @echo off
 rem Installs OneEighty Motion Blur for Premiere Pro / After Effects (all users).
-rem Copies OneEighty.aex and its RIFE model (rife-v4.6, for Quality Extra High)
-rem into Adobe's shared plug-in folder. Needs administrator
-rem rights (asks for them).
+rem Copies OneEighty.aex, its RIFE model (rife-v4.6, for Quality High) and, when
+rem this package has it, NVIDIA's TensorRT runtime (tensorrt-rtx: see the
+rem notice inside that folder) into Adobe's shared plug-in folder. Needs
+rem administrator rights (asks for them).
 setlocal
 
 net session >nul 2>&1
@@ -37,6 +38,12 @@ copy /y "%SRC%" "%DEST%\OneEighty.aex" >nul || goto :fail
 if exist "%~dp0rife-v4.6\flownet.bin" (
     if not exist "%DEST%\rife-v4.6" mkdir "%DEST%\rife-v4.6" || goto :fail
     copy /y "%~dp0rife-v4.6\flownet.*" "%DEST%\rife-v4.6\" >nul || goto :fail
+)
+rem an earlier version's TensorRT files go first (another runtime version, or this package has none)
+if exist "%DEST%\tensorrt-rtx" rmdir /s /q "%DEST%\tensorrt-rtx"
+if exist "%~dp0tensorrt-rtx\tensorrt_rtx_1_7.dll" (
+    mkdir "%DEST%\tensorrt-rtx" || goto :fail
+    copy /y "%~dp0tensorrt-rtx\*" "%DEST%\tensorrt-rtx\" >nul || goto :fail
 )
 
 echo.

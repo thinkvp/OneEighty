@@ -14,8 +14,9 @@ REQUIREMENTS
     newer with a current driver (the effect falls back to the CPU otherwise -
     correct, but much slower). The Microsoft Visual C++ runtime comes with
     Premiere Pro.
-  - or macOS 12 or later on Apple Silicon (M1 or newer). The effect runs on
-    the Mac's GPU (Metal). New in v0.10 and less tested than Windows.
+  - macOS: on hold. The last macOS build is v0.11.0 (macOS 12 or later on
+    Apple Silicon), a separate download:
+    https://github.com/thinkvp/OneEighty/releases/tag/v0.11.0
 
 
 INSTALL ON WINDOWS
@@ -28,14 +29,14 @@ INSTALL ON WINDOWS
   To remove a zip install, run "Uninstall OneEighty.bat".
 
 
-INSTALL ON macOS
+INSTALL ON macOS (v0.11.0, the last macOS build: see REQUIREMENTS)
   The plugin isn't notarized by Apple, so macOS blocks it until you clear the
   "downloaded from the internet" flag. Close Premiere Pro, After Effects and
   Media Encoder, open Terminal and run these two lines (the second asks for
   your Mac password). This assumes the zip was unpacked in Downloads:
 
-    xattr -dr com.apple.quarantine ~/Downloads/OneEighty-{VERSION}-mac/OneEighty.plugin
-    sudo cp -R ~/Downloads/OneEighty-{VERSION}-mac/OneEighty.plugin "/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/"
+    xattr -dr com.apple.quarantine ~/Downloads/OneEighty-v0.11.0-mac/OneEighty.plugin
+    sudo cp -R ~/Downloads/OneEighty-v0.11.0-mac/OneEighty.plugin "/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/"
 
   Then in Premiere Pro: Effects > Video Effects > OneEighty > OneEighty
   Motion Blur. To update, delete the old OneEighty.plugin first (below).
@@ -51,19 +52,26 @@ USING IT
   Shutter angle       Amount of blur to simulate (180 = normal film look).
                       The slider starts at 90: below that the footage
                       already has the blur, so nothing changes.
-  Quality             Normal (default): optical-flow motion blur, on the GPU.
-                      High: in-between frames from the RIFE neural network,
-                      averaged like a real shutter: clean backgrounds next
-                      to fast objects. About 3x slower than Normal; needs
-                      the NVIDIA GPU on Windows (otherwise renders as
-                      Normal). Advanced has its sample count and analysis
-                      size for trading quality against speed.
+  Quality             Normal: optical-flow motion blur, on the GPU.
+                      High (default): in-between frames from the RIFE
+                      neural network, averaged like a real shutter: clean
+                      backgrounds next to fast objects. Needs the NVIDIA GPU
+                      on Windows (otherwise renders as Normal). On NVIDIA
+                      RTX 30-series and newer cards it runs through NVIDIA
+                      TensorRT for RTX when this package includes it (the
+                      "tensorrt-rtx" folder: NVIDIA's software under
+                      NVIDIA's licence, see the notice in that folder);
+                      elsewhere through its standard engine, which is about
+                      3x slower than Normal. Advanced has its sample count
+                      and analysis size for trading quality against speed.
   Exact frame timing  On (default): even motion for 59.94p -> 25p.
   Advanced            Fast playback (on by default: while Premiere plays,
                       a quicker, slightly less accurate blur; paused
                       frames, rendered previews and exports always use
                       Quality as set), source shutter angle / frame rate,
-                      High samples and analysis size, motion-vector view,
+                      High samples, analysis size, how many samples share a
+                      network pass and which engine runs it (TensorRT if
+                      available, or Standard), motion-vector view,
                       Force CPU, debug log (Windows: %TEMP%\OneEighty.log,
                       macOS: ~/Library/Logs/OneEighty.log), updates.
 

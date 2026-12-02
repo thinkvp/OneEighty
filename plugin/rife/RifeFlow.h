@@ -16,6 +16,11 @@
 #include <string>
 #include <vector>
 
+namespace oe::gpu
+{
+class FieldSource; // gpu/GpuMotionBlur.h
+}
+
 namespace oe::rife
 {
 
@@ -51,6 +56,15 @@ public:
     // AnalysisSize). Thread-safe (the GPU part is serialised).
     virtual bool Estimate(const cv::Mat* const* frames, int nFrames, const ChannelOrder& order, int maxPixels,
                           Segment* segs, int nSegs, std::string* err) = 0;
+
+    // An engine that makes its fields on the GPU engine's own device instead
+    // (RIFE through TensorRT, RifeTrt.h) returns its field source here;
+    // RenderShutter then goes through gpu::Engine::ProcessShutter and never
+    // calls Estimate.
+    virtual gpu::FieldSource* DeviceFields() { return nullptr; }
+
+    // For the log (empty when there is nothing to say).
+    virtual std::string Describe() const { return {}; }
 };
 
 // The size RIFE works at for a frame of W x H and a budget of maxPixels.

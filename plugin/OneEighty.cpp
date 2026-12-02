@@ -25,6 +25,9 @@
 #include "UpdateCheck.h"
 #include "Platform.h"
 #include "rife/RifeShutter.h"
+#if defined(_WIN32) && defined(OE_TRT)
+    #include "rife/RifeTrt.h"
+#endif
 
 #include <opencv2/video/tracking.hpp> // DIS presets
 
@@ -210,7 +213,7 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef*[], PF_
     PF_ADD_FLOAT_SLIDERX("Shutter angle", 0, 720, 90, 360, 180, PF_Precision_INTEGER, 0, 0, OE_TARGET_SHUTTER_DISK_ID);
 
     AEFX_CLR_STRUCT(def);
-    PF_ADD_POPUP("Quality", OE_QUALITY_COUNT, OE_QUALITY_NORMAL, OE_QUALITY_CHOICES, OE_QUALITY_DISK_ID);
+    PF_ADD_POPUP("Quality", OE_QUALITY_COUNT, OE_QUALITY_DEFAULT, OE_QUALITY_CHOICES, OE_QUALITY_DISK_ID);
 
     AEFX_CLR_STRUCT(def);
     PF_ADD_CHECKBOXX("Exact frame timing", TRUE, 0, OE_EXACT_TIMING_DISK_ID);
@@ -237,6 +240,11 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef*[], PF_
     AEFX_CLR_STRUCT(def);
     PF_ADD_POPUP("High RIFE passes", OE_RIFE_PASSES_COUNT, OE_RIFE_PASSES_DEFAULT, OE_RIFE_PASSES_CHOICES,
                  OE_RIFE_PASSES_DISK_ID);
+
+    // (see OE_RIFE_ENGINE_CHOICES in OneEightyParams.h)
+    AEFX_CLR_STRUCT(def);
+    PF_ADD_POPUP("High engine", OE_RIFE_ENGINE_COUNT, OE_RIFE_ENGINE_DEFAULT, OE_RIFE_ENGINE_CHOICES,
+                 OE_RIFE_ENGINE_DISK_ID);
 
     AEFX_CLR_STRUCT(def);
     PF_ADD_FLOAT_SLIDERX("Source shutter angle", 1, 360, 1, 360, 180, PF_Precision_INTEGER, 0, 0,
@@ -445,6 +453,51 @@ oe::rife::Engine* RifeEngine()
     }
     return gRife.get();
 }
+
+#if defined(_WIN32) && defined(OE_TRT)
+// Quality High through TensorRT for RTX (the Advanced "High engine" control's
+// default; rife/RifeTrt.h). It runs inside the GPU engine's CUDA context
+// (Premiere's own), so unlike RifeEngine it needs no Vulkan device and no
+// waiting for Premiere's GPU set-up. Created on first use; nullptr when its
+// files are missing or it has failed (High then uses the standard engine).
+std::unique_ptr<oe::rife::Engine> gTrt;
+bool gTrtTried = false;
+bool gTrtFailed = false;
+bool gTrtDescribed = false;
+
+oe::rife::Engine* TrtRife()
+{
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    if (!gTrtTried)
+    {
+        gTrtTried = true;
+        std::string err;
+        gTrt = oe::rife::CreateTrtNextToPlugin(&err);
+        if (gTrt)
+            Log("[rife] TensorRT for RTX: found; it starts with the first frame");
+        else
+            Log("[rife] TensorRT for RTX unavailable (%s) -> standard engine", err.c_str());
+    }
+    return gTrtFailed ? nullptr : gTrt.get();
+}
+
+// After a render through it: its start-up note once, or its failure (the
+// standard engine then takes over, starting with the same frame: see Render).
+void TrtRifeResult(oe::rife::Engine* e, bool ok, const std::string& err)
+{
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    if (!ok && !gTrtFailed)
+    {
+        gTrtFailed = true;
+        Log("[rife] TensorRT for RTX failed (%s) -> standard engine", err.c_str());
+    }
+    else if (ok && !gTrtDescribed)
+    {
+        gTrtDescribed = true;
+        Log("[rife] %s", e->Describe().c_str());
+    }
+}
+#endif
 
 bool SameOrder(const oe::ChannelOrder& a, const oe::ChannelOrder& b)
 {
@@ -1102,6 +1155,7 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
     const bool pair = pairPlan && have1 && have2;
     oe::rife::ShutterStats rstats;
     int rifeSamples = 0, rifePixels = 0;
+    const char* rifeVia = "";
     // Exact timing: the frame before A and the one after B, for High's
     // shutter and Normal's two-sided motion; fetched once, when first needed.
     const Fetched* fPrevA = nullptr;
@@ -1122,9 +1176,17 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
     oe::Cuts cuts;
     try
     {
-        if (q == OE_QUALITY_HIGH && eng && have2)
+        if (q >= OE_QUALITY_HIGH && eng && have2)
         {
-            if (oe::rife::Engine* rife = RifeEngine())
+            oe::rife::Engine* rife = nullptr;
+            bool viaTrt = false; // through TensorRT for RTX ("High engine")
+#if defined(_WIN32) && defined(OE_TRT)
+            if (params[OE_RIFE_ENGINE]->u.pd.value != OE_RIFE_ENGINE_STANDARD)
+                viaTrt = (rife = TrtRife()) != nullptr;
+#endif
+            if (!rife)
+                rife = RifeEngine();
+            if (rife)
             {
                 oe::rife::ShutterFrames sf;
                 double t = 0;
@@ -1159,7 +1221,29 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
                 {
                     done = oe::rife::RenderShutter(*rife, *eng, sf, order, argb && !outFloat, t, hw, rifeSamples,
                                                    rifePixels, vectors, out.data, out.step, &rstats, &gerr, perPass);
+#if defined(_WIN32) && defined(OE_TRT)
+                    if (viaTrt)
+                    {
+                        TrtRifeResult(rife, done, gerr);
+                        if (!done)
+                        {
+                            // TensorRT failed (noted; not tried again this session):
+                            // this same frame through the standard engine, so no
+                            // frame of a High render ever comes out as Normal for it
+                            viaTrt = false;
+                            if (oe::rife::Engine* standard = RifeEngine())
+                            {
+                                gerr.clear();
+                                rstats = oe::rife::ShutterStats();
+                                done = oe::rife::RenderShutter(*standard, *eng, sf, order, argb && !outFloat, t, hw,
+                                                               rifeSamples, rifePixels, vectors, out.data, out.step,
+                                                               &rstats, &gerr, perPass);
+                            }
+                        }
+                    }
+#endif
                     path = done ? "rife" : "hybrid (rife failed)";
+                    rifeVia = viaTrt ? "TensorRT" : "ncnn";
                 }
             }
             else
@@ -1358,12 +1442,12 @@ PF_Err Render(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], P
     if (log)
     {
         const double totalMs = std::chrono::duration<double, std::milli>(Clock::now() - tStart).count();
-        char extraInfo[160] = "";
+        char extraInfo[200] = "";
         if (rstats.samples)
             snprintf(extraInfo, sizeof(extraInfo),
-                     " | rife: %d samples (set %d) in %d passes from %d pair(s) at <=%.1f MP, RIFE %.0fms, warp %.1fms",
+                     " | rife: %d samples (set %d) in %d passes from %d pair(s) at <=%.1f MP, RIFE %.0fms, warp %.1fms, via %s",
                      rstats.samples, rifeSamples, rstats.passes, rstats.pairs, rifePixels / 1e6, rstats.rifeMs,
-                     rstats.gpuMs);
+                     rstats.gpuMs, rifeVia);
         Log("[%s] render%s%s%s forceCpu=%d t=%d/%u view=%d %dx%d ds=%d/%d quality=%d %s | srcFps=%.3f (%s) speed=%.2f timeline=%.3f "
             "(src frames/out %.2f; host orig=%.3f media=%.3f) | "
             "timing=%s p=%.3f a=%.3f d1:%s d2:%s | halfWidth=%.3f q=%d | fetch=%.1fms (d1 %.1fms, d2 %.1fms, %d frames) compute=%.1fms "

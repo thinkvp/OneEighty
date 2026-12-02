@@ -29,10 +29,12 @@ each output frame at its true 1/25 s moment, so motion advances evenly.
 Uninstall from Windows *Settings › Apps*. A `.zip` with install/uninstall scripts
 is also attached to each release for manual installs.
 
-**macOS (Apple Silicon, new in v0.10):** download **`OneEighty-v…-mac-arm64.zip`**
-and unpack it. The plugin isn't notarized, so clear macOS's download flag and copy
-it into Adobe's plug-in folder from Terminal (Premiere closed; `README.txt` in the
-zip has the exact lines):
+**macOS (Apple Silicon): on hold.** The last macOS build is
+[v0.11.0](https://github.com/thinkvp/OneEighty/releases/tag/v0.11.0); newer versions
+are Windows only for now (see *Known limitations*). To install v0.11.0, download
+**`OneEighty-v0.11.0-mac-arm64.zip`** from that release and unpack it. The plugin
+isn't notarized, so clear macOS's download flag and copy it into Adobe's plug-in
+folder from Terminal (Premiere closed; `README.txt` in the zip has the exact lines):
 
 ```bash
 xattr -dr com.apple.quarantine OneEighty.plugin
@@ -49,11 +51,11 @@ Studios can switch the automatic check off with the environment variable
 on macOS `defaults write com.thinkvp.OneEighty DisableUpdateCheck -bool true`.
 
 **Requirements:** Premiere Pro (tested with Premiere Pro 2026 / 26.x) on Windows
-10/11 64-bit, or on macOS 12+ with Apple Silicon. On Windows an NVIDIA GeForce
+10/11 64-bit (v0.11.0 also on macOS 12+ with Apple Silicon). On Windows an NVIDIA GeForce
 RTX 20-series or newer GPU is strongly recommended; without one the effect still
 works, on the CPU, but much more slowly. Quality **High** needs the NVIDIA GPU
 (its driver includes the Vulkan support it uses); without it, High renders as
-Normal. On a Mac everything runs on the built-in GPU (Metal).
+Normal. The macOS build runs everything on the built-in GPU (Metal).
 
 ## Using it
 
@@ -64,9 +66,9 @@ Drop the effect on a 50p / 59.94p clip (at 100% speed) in a 25p sequence. Sped-u
 | Control | |
 |---|---|
 | **Shutter angle** | The blur to simulate at the timeline rate. 180° is the classic film look; 360° is the maximum smear. The slider starts at 90°: the footage already has that much blur (50p shot at 180° = 90° at 25p; 75° for 59.94p), so lower settings add nothing. You can still type 0–720. |
-| **Quality** | **Normal** (default): optical-flow motion blur, motion and blur both on the GPU. **High**: builds 6 in-between frames per output frame with the RIFE neural network and averages them, like a real shutter: clean backgrounds next to fast objects (no smudged court lines beside a bouncing ball) and a natural streak on the object. About 3× slower than Normal; *Advanced* has its sample count and analysis size for trading quality against speed. Works on 10-bit / log / 32-bit footage at full precision. |
+| **Quality** | **Normal**: optical-flow motion blur, motion and blur both on the GPU. **High** (default): builds 6 in-between frames per output frame with the RIFE neural network and averages them, like a real shutter: clean backgrounds next to fast objects (no smudged court lines beside a bouncing ball) and a natural streak on the object. On Windows with an NVIDIA RTX 30-series or newer card it runs through NVIDIA TensorRT for RTX when the release includes it; with its standard engine (other cards, macOS) it is about 3× slower than Normal. *Advanced* has its sample count and analysis size for trading quality against speed. Works on 10-bit / log / 32-bit footage at full precision. |
 | **Exact frame timing** | On (default): even motion for 59.94p → 25p. Makes no difference for 50p → 25p. |
-| *Advanced* | **Fast playback** (on by default, see below), source shutter angle and frame rate (auto by default), a **motion-vector view** that shows what the effect is tracking, Force CPU, a debug log (`%TEMP%\OneEighty.log`), and update checks. |
+| *Advanced* | **Fast playback** (on by default, see below), Quality High's samples, analysis size, how many samples share a network pass and which engine runs the network, source shutter angle and frame rate (auto by default), a **motion-vector view** that shows what the effect is tracking, Force CPU, a debug log (`%TEMP%\OneEighty.log`), and update checks. |
 
 **Tips**
 
@@ -121,9 +123,14 @@ at 180° records), PSNR, higher is better:
   frames Premiere itself shows (on sped-up clips too).
 - **Speed changes:** constant speeds work (e.g. 200%); reversed clips and speed
   ramps (keyframed time remapping) aren't supported.
-- Tested in **Premiere Pro on Windows with an NVIDIA RTX 4070**. The plugin also
-  loads in After Effects, but that's untested. The macOS build (Apple Silicon,
-  Metal) is new and has had much less testing than Windows.
+- Tested in **Premiere Pro on Windows with an NVIDIA RTX 4070 and RTX 5070 Ti**.
+  The plugin also loads in After Effects, but that's untested.
+- **macOS is on hold.** v0.11.0 is the last macOS build (Apple Silicon, Metal); it
+  had much less testing than Windows. The Mac code is still in the repository
+  but hasn't been built or tested since, and the newer work (faster GPU motion,
+  the TensorRT engine for Quality High) is Windows only. Anyone who wants to
+  pick it up: the notes are in `plugin/README.md`, and the branch `mac-v0.11`
+  marks the last state that was tested on a Mac.
 
 ## Building from source
 

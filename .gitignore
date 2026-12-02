@@ -30,3 +30,4 @@ prototype/compare.png
 # Release packages (python release/make_release.py)
 /dist/
 /deps/mvk-tmp/
+/deps/tensorrt-rtx/

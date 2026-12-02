@@ -9,6 +9,14 @@
 --mac: also -> dist/OneEighty-v<version>-mac-arm64.zip, from the zip the macOS
 CI job uploads (OneEighty.plugin), with README.txt, LICENSE and notices.
 The version is read from plugin/OneEightyParams.h.
+
+When the build has it (plugin/build/tensorrt-rtx, made by build.bat with the
+TensorRT for RTX SDK under deps/tensorrt-rtx), both Windows packages also carry
+NVIDIA's TensorRT runtime, the RIFE engine for it and their notices: Quality
+High's default engine on RTX cards. --no-tensorrt leaves it out (the effect
+then uses its standard engine; the download is ~100 MB smaller).
+--dist <folder>: write there instead of dist/ (to try a package without
+touching released files).
 """
 import os
 import re
@@ -30,8 +38,21 @@ if not AEX.exists():
 if not (MODEL / "flownet.bin").exists() or not (MODEL / "flownet.param").exists():
     raise SystemExit(f"{MODEL} incomplete - run deps\\setup_rife.bat, then plugin\\build.bat")
 
-dist = ROOT / "dist"
-dist.mkdir(exist_ok=True)
+# NVIDIA TensorRT for RTX (see plugin/rife/RifeTrt.h): all or nothing. The runtime is NVIDIA's, not MIT: it
+# never travels without the notice of its licence and NVIDIA's own open-source notices.
+TRT = ROOT / "plugin" / "build" / "tensorrt-rtx"
+TRT_FILES = ("tensorrt_rtx_1_7.dll", "rife46_fields_fp16.engine", "NVIDIA-TensorRT-RTX-NOTICE.txt",
+             "NVIDIA-TensorRT-RTX-Acknowledgements.txt")
+with_trt = "--no-tensorrt" not in sys.argv and (TRT / TRT_FILES[0]).exists()
+if with_trt:
+    missing = [n for n in TRT_FILES if not (TRT / n).exists()]
+    extra = sorted(p.name for p in TRT.iterdir() if p.name not in TRT_FILES)
+    if missing or extra:
+        raise SystemExit(f"{TRT}: missing {missing}, unexpected {extra} - run plugin\\build.bat (or pass --no-tensorrt)")
+print("TensorRT for RTX:", "included" if with_trt else "not included (standard engine only)")
+
+dist = Path(sys.argv[sys.argv.index("--dist") + 1]).resolve() if "--dist" in sys.argv else ROOT / "dist"
+dist.mkdir(parents=True, exist_ok=True)
 readme = (REL / "README.txt").read_text(encoding="utf-8").replace("{VERSION}", f"v{ver}")
 (dist / "README.txt").write_text(readme.replace("\n", "\r\n"), encoding="utf-8", newline="")
 
@@ -42,6 +63,9 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     z.write(AEX, f"{folder}/OneEighty.aex")
     for name in ("flownet.param", "flownet.bin"):
         z.write(MODEL / name, f"{folder}/rife-v4.6/{name}")
+    if with_trt:
+        for name in TRT_FILES:
+            z.write(TRT / name, f"{folder}/tensorrt-rtx/{name}")
     for name in ("Install OneEighty.bat", "Uninstall OneEighty.bat"):
         z.write(REL / name, f"{folder}/{name}")
     z.write(dist / "README.txt", f"{folder}/README.txt")
@@ -58,7 +82,8 @@ iscc = next((Path(c) for c in candidates if c and Path(c).exists()), None)
 if not iscc:
     print("Inno Setup 6 not found: skipped the installer")
 else:
-    r = subprocess.run([str(iscc), "/Q", f"/DAppVersion={ver}", f"/DRootDir={ROOT}", str(REL / "OneEighty.iss")],
+    r = subprocess.run([str(iscc), "/Q", f"/DAppVersion={ver}", f"/DRootDir={ROOT}", f"/DDistDir={dist}"] +
+                       (["/DWithTrt=1"] if with_trt else []) + [str(REL / "OneEighty.iss")],
                        capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(r.stdout + r.stderr)

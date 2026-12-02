@@ -32,6 +32,7 @@ parts = [
     "| [OpenCV](https://opencv.org) 4 (core, imgproc, video) | DIS optical flow, CPU blur | Apache 2.0 (+ notices below) |",
     "| [zlib](https://zlib.net) | dependency of OpenCV core | zlib licence |",
     "| NVIDIA CUDA Runtime (`cudart_static`) | GPU processing (Windows) | NVIDIA CUDA Toolkit EULA (redistributable component) |",
+    "| NVIDIA TensorRT for RTX runtime (`tensorrt-rtx/tensorrt_rtx_1_7.dll`, a separate file next to the Windows plugin, in releases that include it) | running the RIFE network on NVIDIA RTX GPUs, Quality High | NVIDIA Software License Agreement for TensorRT for RTX: proprietary, **not** MIT (see below) |",
     "| [ncnn](https://github.com/Tencent/ncnn) | running the RIFE network on the GPU (Vulkan), Quality High | BSD 3-clause (+ notices below) |",
     "| [glslang](https://github.com/KhronosGroup/glslang) | compiling ncnn's GPU shaders | BSD 3-clause and others (below) |",
     "| [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) | RIFE's Warp layer shaders and the ncnn conversion of the model (`rife-v4.6`) | MIT |",
@@ -52,6 +53,14 @@ parts = [
     "This software contains the NVIDIA CUDA Runtime library, a redistributable",
     "component of the NVIDIA CUDA Toolkit, distributed under the NVIDIA CUDA",
     "Toolkit End User License Agreement: https://docs.nvidia.com/cuda/eula/",
+    "",
+    "---",
+    "",
+    "## NVIDIA TensorRT for RTX runtime (Windows releases that include the `tensorrt-rtx` folder)",
+    "",
+    "```",
+    text(ROOT / "release" / "NVIDIA-TensorRT-RTX-NOTICE.txt"),
+    "```",
     "",
 ]
 parts += block("RIFE model (Practical-RIFE, MIT)", text(THIRD / "rife-model" / "LICENSE-Practical-RIFE"))

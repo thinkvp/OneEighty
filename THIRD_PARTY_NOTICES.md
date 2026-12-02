@@ -10,6 +10,7 @@ ship with the RIFE model files:
 | [OpenCV](https://opencv.org) 4 (core, imgproc, video) | DIS optical flow, CPU blur | Apache 2.0 (+ notices below) |
 | [zlib](https://zlib.net) | dependency of OpenCV core | zlib licence |
 | NVIDIA CUDA Runtime (`cudart_static`) | GPU processing (Windows) | NVIDIA CUDA Toolkit EULA (redistributable component) |
+| NVIDIA TensorRT for RTX runtime (`tensorrt-rtx/tensorrt_rtx_1_7.dll`, a separate file next to the Windows plugin, in releases that include it) | running the RIFE network on NVIDIA RTX GPUs, Quality High | NVIDIA Software License Agreement for TensorRT for RTX: proprietary, **not** MIT (see below) |
 | [ncnn](https://github.com/Tencent/ncnn) | running the RIFE network on the GPU (Vulkan), Quality High | BSD 3-clause (+ notices below) |
 | [glslang](https://github.com/KhronosGroup/glslang) | compiling ncnn's GPU shaders | BSD 3-clause and others (below) |
 | [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) | RIFE's Warp layer shaders and the ncnn conversion of the model (`rife-v4.6`) | MIT |
@@ -30,6 +31,51 @@ the release.
 This software contains the NVIDIA CUDA Runtime library, a redistributable
 component of the NVIDIA CUDA Toolkit, distributed under the NVIDIA CUDA
 Toolkit End User License Agreement: https://docs.nvidia.com/cuda/eula/
+
+---
+
+## NVIDIA TensorRT for RTX runtime (Windows releases that include the `tensorrt-rtx` folder)
+
+```
+NVIDIA TensorRT for RTX runtime, as included with OneEighty Motion Blur (Windows)
+================================================================================
+
+The folder "tensorrt-rtx" next to OneEighty.aex contains:
+
+  tensorrt_rtx_1_7.dll
+      NVIDIA TensorRT for RTX runtime library, version 1.7.1.
+      Copyright (c) NVIDIA Corporation and affiliates. All rights reserved.
+
+  rife46_fields_fp16.engine
+      The RIFE v4.6 network (MIT licensed, see THIRD_PARTY_NOTICES.md)
+      prepared for that runtime.
+
+  NVIDIA-TensorRT-RTX-Acknowledgements.txt
+      NVIDIA's notices for the open-source software inside the runtime.
+
+OneEighty uses the runtime to run the RIFE network for Quality High on NVIDIA
+RTX graphics cards ("High engine: TensorRT if available" under Advanced).
+Without this folder the effect works as before, with its standard engine.
+
+The runtime library is NOT part of OneEighty's MIT-licensed code. It is
+proprietary software of NVIDIA Corporation, included here unmodified under the
+NVIDIA Software License Agreement for TensorRT for RTX:
+
+    https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/reference/sla.html
+
+By installing or using it you agree to that agreement. In particular:
+
+  - it is provided for use by OneEighty only, on systems with an NVIDIA GPU;
+  - you may not distribute it separately from OneEighty, modify it, reverse
+    engineer, decompile or disassemble it, or remove NVIDIA's notices from it;
+  - NVIDIA provides it as is, without warranty.
+
+If you do not agree, delete the "tensorrt-rtx" folder: OneEighty then uses its
+standard engine.
+
+NVIDIA and TensorRT are trademarks of NVIDIA Corporation. OneEighty is an
+independent project and is not sponsored or endorsed by NVIDIA.
+```
 
 ---
 

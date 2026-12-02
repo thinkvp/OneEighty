@@ -443,6 +443,38 @@ __global__ void KRifeAccum(const char* f0, size_t p0, const char* f1, size_t p1,
 }
 
 // 8-bit -> float4 (B,G,R,A order internally). argb: source bytes are A,R,G,B.
+// A frame as RIFE's input, made on the device (ProcessShutter): the float BGRA
+// frame area-averaged to aw x ah (as cv::resize INTER_AREA does on the CPU
+// for the ncnn engine), planar R, G, B, clamped to 0..1.
+__global__ void KRifeInput(const char* frame, size_t pitch, int W, int H, int aw, int ah, float* dst)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= aw || y >= ah)
+        return;
+    const float sx = (float)W / aw, sy = (float)H / ah;
+    const float x0 = x * sx, x1 = fminf((x + 1) * sx, (float)W), y0 = y * sy, y1 = fminf((y + 1) * sy, (float)H);
+    float b = 0, g = 0, r = 0, wsum = 0;
+    for (int iy = (int)y0; iy < (int)ceilf(y1) && iy < H; ++iy)
+    {
+        const float wy = fminf(iy + 1.0f, y1) - fmaxf((float)iy, y0);
+        const float4* row = reinterpret_cast<const float4*>(frame + (size_t)iy * pitch);
+        for (int ix = (int)x0; ix < (int)ceilf(x1) && ix < W; ++ix)
+        {
+            const float wgt = wy * (fminf(ix + 1.0f, x1) - fmaxf((float)ix, x0));
+            const float4 p = row[ix]; // x=B y=G z=R
+            b += wgt * p.x;
+            g += wgt * p.y;
+            r += wgt * p.z;
+            wsum += wgt;
+        }
+    }
+    const float inv = 1.0f / fmaxf(wsum, 1e-12f);
+    const size_t n = (size_t)aw * ah, k = (size_t)y * aw + x;
+    dst[k] = fminf(fmaxf(r * inv, 0.0f), 1.0f);
+    dst[n + k] = fminf(fmaxf(g * inv, 0.0f), 1.0f);
+    dst[2 * n + k] = fminf(fmaxf(b * inv, 0.0f), 1.0f);
+}
+
 __global__ void KU8ToF4(const unsigned char* src, size_t sp, char* dst, size_t dp, int w, int h, int argb)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -661,6 +693,8 @@ public:
             dis_.Release();
             for (auto* t : {&tilesA_[0], &tilesA_[1], &tilesB_[0], &tilesB_[1]})
                 t->Release();
+            for (auto& r : rifeIn_)
+                r.Release();
         }
         if (ctx_ && !host_)
             cuCtxDestroy(ctx_); // pairs with the cuCtxCreate in Init (a host's context stays the host's)
@@ -826,6 +860,88 @@ public:
                 break;
         }
         ok = ok && Finish(stats, err);
+        ok = ok && Download(out, outRowBytes, frames[0].argb, frames[0].isFloat, err);
+        return ok;
+    }
+
+    // The engine's device memory, for a FieldSource while ProcessShutter calls it.
+    struct BoundMemory final : DeviceMemory
+    {
+        void* Alloc(size_t bytes) override { return DevAlloc(bytes); }
+        void Free(void* p) override { DevFree(p); }
+    };
+
+    bool ProcessShutter(const HostImage* frames, int nFrames, const TimeSample* samples, int nSamples, int aw, int ah,
+                        FieldSource& src, void* out, size_t outRowBytes, bool showVectors, Stats* stats,
+                        std::string* err) override
+    {
+        if (nFrames < 1 || nFrames > kMaxFrames || nSamples < 1 || aw < 2 || ah < 2)
+            return Fail(err, "bad sample setup");
+        for (int i = 1; i < nFrames; ++i)
+            if (frames[i].width != frames[0].width || frames[i].height != frames[0].height ||
+                frames[i].isFloat != frames[0].isFloat)
+                return Fail(err, "frame size/format mismatch");
+        using WallClock = std::chrono::steady_clock;
+        std::lock_guard<std::mutex> lock(mu_);
+        Bind bind(*this);
+        if (!bind.ok)
+            return Fail(err, bind.Error());
+        const int W = frames[0].width, H = frames[0].height;
+        bool ok = EnsureOut(W, H, err);
+        const dim3 b(16, 16), g = Grid(W, H, b);
+        // the frames, and each as RIFE's input at the analysis size
+        for (int i = 0; i < nFrames && ok; ++i)
+        {
+            ok = Upload(frames[i], i, err);
+            if (ok && !rifeIn_[i].Ensure((size_t)3 * aw * ah))
+                ok = Fail(err, "out of GPU memory (RIFE input)");
+            if (ok)
+                KRifeInput<<<Grid(aw, ah, b), b>>>((const char*)frame_[i].ptr, frame_[i].pitch, W, H, aw, ah,
+                                                   rifeIn_[i].p);
+        }
+        if (ok)
+        {
+            cudaEventRecord(ev_[0], nullptr);
+            cudaEventRecord(ev_[2], nullptr);
+        }
+        BoundMemory mem;
+        DeviceField field;
+        double fieldMs = 0;
+        for (int i = 0; i < nSamples && ok; ++i)
+        {
+            const TimeSample& s = samples[i];
+            if (s.frame0 < 0 || s.frame0 >= nFrames || s.frame1 < 0 || s.frame1 >= nFrames)
+            {
+                ok = Fail(err, "bad time sample");
+                break;
+            }
+            if (i == 0 || s.frame0 != samples[i - 1].frame0 || s.frame1 != samples[i - 1].frame1 ||
+                s.passTime != samples[i - 1].passTime)
+            {
+                // a new network pass: everything queued so far (its input, the
+                // warps reading the previous field) finishes first
+                cudaStreamSynchronize(nullptr);
+                const auto t0 = WallClock::now();
+                ok = src.Field(rifeIn_[s.frame0].p, rifeIn_[s.frame1].p, aw, ah, s.passTime, mem, &field, err);
+                fieldMs += std::chrono::duration<double, std::milli>(WallClock::now() - t0).count();
+                if (ok && (!field.flow || !field.mask || field.width < 2 || field.height < 2))
+                    ok = Fail(err, "no field from the source");
+                if (!ok)
+                    break;
+            }
+            const DevBuf& a = frame_[s.frame0];
+            const DevBuf& c = frame_[s.frame1];
+            KRifeAccum<<<g, b>>>((const char*)a.ptr, a.pitch, (const char*)c.ptr, c.pitch, W, H,
+                                 (const float4*)field.flow, field.flowRowBytes, (const float*)field.mask,
+                                 field.maskRowBytes, field.width, field.height, showVectors ? 1.0f : s.weight,
+                                 (char*)out_.ptr, out_.pitch, i == 0 ? 1 : 0, showVectors ? 1 : 0, s.scale0, s.scale1,
+                                 s.maskOdds);
+            if (showVectors)
+                break;
+        }
+        ok = ok && Finish(stats, err);
+        if (ok && stats)
+            stats->flowMs = fieldMs; // (wall clock; gpuMs spans it)
         ok = ok && Download(out, outRowBytes, frames[0].argb, frames[0].isFloat, err);
         return ok;
     }
@@ -1290,6 +1406,7 @@ private:
     DevBuf frame_[kMaxFrames], out_, stage_[kMaxFrames], stageOut_; // float frames, output, 8-bit staging
     DevBuf stageOutF_; // float output staging, for bottom-up host rows only (see BottomUp)
     DevBuf fieldFlow_, fieldMask_;                                   // Quality High: one sample's field
+    dis::Buf<float> rifeIn_[kMaxFrames];                             // ProcessShutter: the frames as RIFE's input
     DevBuf flowA_, flowB_, mipA_[3], mipB_[3];
     dis::Buf<float2> tilesA_[2], tilesB_[2]; // layered blur: tile max, neighbourhood max
     cudaEvent_t ev_[3] = {}; // start, end, end of motion estimation
