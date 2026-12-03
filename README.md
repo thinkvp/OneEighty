@@ -4,7 +4,7 @@ A Premiere Pro effect that gives high-frame-rate footage the motion blur of a
 **180° shutter** when it plays at normal speed on a lower-rate timeline, and
 evens out the stutter of uneven conversions like **59.94p → 25p**.
 
-![Original clip, ReelSmart Motion Blur, and OneEighty at 180° in Normal and High quality](docs/screenshots/Comparison%201.png)
+![Original clip, and OneEighty at 180° in Normal and High quality](docs/screenshots/Comparison.png)
 
 ## The problem
 
